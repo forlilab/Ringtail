@@ -1364,7 +1364,7 @@ class RingtailCore:
         with self.storageman as sm:
             sql = sm.prepare_column_export_query(columns, bookmark_name)
 
-        self._export_csv(sql, csv_name, False)
+        self._export_csv(sql, csv_name, is_table=False)
 
     @_wrap_exceptions
     def get_custom_fields(self) -> dict:
@@ -1386,7 +1386,7 @@ class RingtailCore:
             table (str): table to be exported
             csv_name (str, optional): name of csv file. Defaults to "table_output.csv".
         """
-        self._export_csv(table, csv_name, True)
+        self._export_csv(table, csv_name, is_table=True)
 
     @_wrap_exceptions
     def export_sql_to_csv(self, sql: str, csv_name: str = "sql_output.csv"):
@@ -1397,7 +1397,7 @@ class RingtailCore:
             sql (str): query as a string
             csv_name (str, optional): name of csv file. Defaults to "sql_output.csv".
         """
-        self._export_csv(sql, csv_name, False)
+        self._export_csv(sql, csv_name, is_table=False)
 
     @_wrap_exceptions
     def export_bookmark_db(self, bookmark_name: str, db_filepath: str = None) -> str:
@@ -2886,7 +2886,7 @@ class RingtailCore:
         logger.info(f"Number of cluster representative ligands: {count_reps}")
         return output_bookmark, count_reps
 
-    def _export_csv(self, requested_data: str, csv_name: str, table=False):
+    def _export_csv(self, requested_data: str, csv_name: str, is_table=False):
         """Get requested data from database, export as CSV
 
         Args:
@@ -2895,7 +2895,7 @@ class RingtailCore:
             table (bool): flag indicating is requested data is a table name
         """
         with self.storageman as sm:
-            df = sm.to_dataframe(requested_data, table=table)
+            df = sm.to_dataframe(requested_data, is_table=is_table)
         if "pose_coordinates" in df.columns:
             df["pose_coordinates"] = df["pose_coordinates"].map(
                 lambda stored: (

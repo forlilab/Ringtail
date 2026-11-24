@@ -1528,7 +1528,7 @@ class StorageManager(ABC):
             query.ORDER_BY(fields[order_column])
         return query.build()[0]
 
-    def to_dataframe(self, requested_data: str, table=True) -> pd.DataFrame:
+    def to_dataframe(self, requested_data: str, is_table=True) -> pd.DataFrame:
         """Returns a panda dataframe of table or query given as requested_data
 
         Args:
@@ -1538,7 +1538,7 @@ class StorageManager(ABC):
         Returns:
             pd.DataFrame: dataframe of requested data
         """
-        if table:
+        if is_table:
             query = self.QueryBuilder()
             if (
                 self.is_bookmark(requested_data)
