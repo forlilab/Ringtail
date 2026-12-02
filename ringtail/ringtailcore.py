@@ -1904,6 +1904,16 @@ class RingtailCore:
             return sm.fetch_histogram_counts(column, num_bins, table)
 
     @_wrap_exceptions
+    def preview_column_export(self, columns:dict[str, str | None], bookmark_name: str=None) -> tuple[list[str],tuple | None]:
+        bookmark = bookmark_name.lower() if bookmark_name else None
+        with self.storageman as sm:
+            sql = sm.prepare_column_export_query(columns,bookmark)
+            cursor = sm.db_query(
+                f"SELECT * FROM ({sql}) AS export_preview LIMIT 1"
+            )
+            return [item[0] for item in cursor.description], cursor.fetchone()
+
+    @_wrap_exceptions
     def all_database_tables(self) -> list[str]:
         """
         Returns a list of all table names in the database
