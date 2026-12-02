@@ -15,6 +15,7 @@ import json
 from pathlib import Path
 from meeko import RDKitMolCreate
 from rdkit import Chem
+import pandas as pd
 
 
 from .logutils import get_logger
@@ -1360,11 +1361,47 @@ class RingtailCore:
                 selection to export. ``None`` or ``Results`` exports all results.
             csv_name (str, optional): name of csv file. Defaults to "columns_output.csv".
         """
-        bookmark_name = bookmark_name.lower() if bookmark_name else None
-        with self.storageman as sm:
-            sql = sm.prepare_column_export_query(columns, bookmark_name)
+        df = self.get_export_dataframe(columns, bookmark_name)
+        df.to_csv(csv_name, index=False)
 
-        self._export_csv(sql, csv_name, is_table=False)
+    @_wrap_exceptions
+    def get_export_dataframe(
+        self,
+        columns: dict[str,str|None] | list[str],
+        bookmark_name: str | None = None,
+        limit: int| None = None,
+    ):
+        column_headers = (
+            dict(columns) 
+            if isinstance(columns, dict)
+            else {name: None for name in columns}
+        )  
+        if not column_headers:
+            raise OptionError("Choose at least one column to export")
+
+        for alias in column_headers.values():
+            if alias is not None and not re.fullmatch(
+                r"[A-Za-z_][A-Za-z0-9_]*", str(alias)
+            ):
+                raise OptionError(
+                    f"Invalid header '{alias}'. Use letters, digits and "
+                    "underscores, and do not start with a digit."
+                )
+        bookmark = bookmark_name.lower() if bookmark_name else None
+        with self.storageman as sm:
+                sql = sm.prepare_column_export_query(
+                    list(column_headers), bookmark
+                )
+
+        if limit is not None:
+            sql = f"SELECT * FROM ({sql}) AS export_data LIMIT {limit}"
+
+        df = self._get_export_dataframe(sql)
+        df.columns = [
+            alias if alias is not None else original
+            for original, alias in zip(df.columns, column_headers.values())
+        ]
+        return df
 
     @_wrap_exceptions
     def get_custom_fields(self) -> dict:
@@ -1902,16 +1939,6 @@ class RingtailCore:
         table = table.lower() if table else None
         with self.storageman as sm:
             return sm.fetch_histogram_counts(column, num_bins, table)
-
-    @_wrap_exceptions
-    def preview_column_export(self, columns:dict[str, str | None], bookmark_name: str=None) -> tuple[list[str],tuple | None]:
-        bookmark = bookmark_name.lower() if bookmark_name else None
-        with self.storageman as sm:
-            sql = sm.prepare_column_export_query(columns,bookmark)
-            cursor = sm.db_query(
-                f"SELECT * FROM ({sql}) AS export_preview LIMIT 1"
-            )
-            return [item[0] for item in cursor.description], cursor.fetchone()
 
     @_wrap_exceptions
     def all_database_tables(self) -> list[str]:
@@ -2896,6 +2923,25 @@ class RingtailCore:
         logger.info(f"Number of cluster representative ligands: {count_reps}")
         return output_bookmark, count_reps
 
+    def _get_export_dataframe(self, requested_data: str, is_table=False) -> pd.DataFrame:
+        with self.storageman as sm:
+            df = sm.to_dataframe(requested_data, is_table=is_table)
+            if "pose_coordinates" in df.columns:
+                df["pose_coordinates"] = df["pose_coordinates"].map(
+                    lambda stored: (
+                        None
+                        if stored is None
+                        else json.dumps(
+                            [
+                                [round(float(c), 3) for c in atom]
+                                for atom in sm._deserialize_pose_coordinates(stored)
+                            ]
+                        )
+                    )
+                )
+
+        return df
+
     def _export_csv(self, requested_data: str, csv_name: str, is_table=False):
         """Get requested data from database, export as CSV
 
@@ -2904,21 +2950,8 @@ class RingtailCore:
             csv_name (str): Name for exported CSV file
             table (bool): flag indicating is requested data is a table name
         """
-        with self.storageman as sm:
-            df = sm.to_dataframe(requested_data, is_table=is_table)
-        if "pose_coordinates" in df.columns:
-            df["pose_coordinates"] = df["pose_coordinates"].map(
-                lambda stored: (
-                    None
-                    if stored is None
-                    else json.dumps(
-                        [
-                            [round(float(c), 3) for c in atom]
-                            for atom in sm._deserialize_pose_coordinates(stored)
-                        ]
-                    )
-                )
-            )
+        df = self._get_export_dataframe(requested_data, is_table)
+            
         df.to_csv(csv_name, index=False)
 
     # endregion
