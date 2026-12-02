@@ -2141,7 +2141,7 @@ class StorageManager(ABC):
             query.JOIN("custom_pose_data", "CT", "pose_id", "Results", kind="LEFT")
 
         ordered_columns = [
-            "ligname", "pose_id", "pose_rank", "docking_score", "leff",
+            "ligand_smile", "ligname", "pose_id", "pose_rank", "docking_score", "leff",
             *custom_columns,
             "comment", "cluster_size", "cluster_rmsd", "num_hb", "receptor",
             "run_number", "delta", "num_interactions", "unbound_energy",
