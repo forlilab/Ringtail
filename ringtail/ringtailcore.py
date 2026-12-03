@@ -1412,6 +1412,8 @@ class RingtailCore:
             dict: {field: type}
         """
         with self.storageman as sm:
+            if not sm._is_table("custom_pose_data"):
+                return {}
             return sm.fetch_dynamic_table_column_names("custom_pose_data")
 
     @_wrap_exceptions
