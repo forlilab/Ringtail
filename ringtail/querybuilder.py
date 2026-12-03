@@ -57,10 +57,17 @@ class QueryBuilder:
         return self
 
     def SELECT_STATUS(self):
-        status_case = """CASE
-            WHEN EXISTS (SELECT 1 FROM Accepted s WHERE s.pose_id = R.pose_id) THEN 'accepted'
-            WHEN EXISTS (SELECT 1 FROM Rejected s WHERE s.pose_id = R.pose_id) THEN 'rejected'
-            WHEN EXISTS (SELECT 1 FROM Maybe s WHERE s.pose_id = R.pose_id) THEN 'maybe'
+        """
+        Adds the status of each pose to the selected columns.
+
+        Returns:
+            QueryBuilder: the same query, modified
+        """
+        results_alias = self.aliased("Results")
+        status_case = f"""CASE
+            WHEN EXISTS (SELECT 1 FROM Accepted s WHERE s.pose_id = {results_alias}.pose_id) THEN 'accepted'
+            WHEN EXISTS (SELECT 1 FROM Rejected s WHERE s.pose_id = {results_alias}.pose_id) THEN 'rejected'
+            WHEN EXISTS (SELECT 1 FROM Maybe s WHERE s.pose_id = {results_alias}.pose_id) THEN 'maybe'
             ELSE ''
         END AS status"""
         self.selects.append(status_case)
@@ -68,7 +75,7 @@ class QueryBuilder:
 
     @staticmethod
     def bookmark_query(bookmark, db_alias=""):
-        # bookmark names are validated to [a-z0-9_] by valid_bookmark_name() before reaching here
+        # bookmark names are validated to [a-z0-9_] by validate_bookmark_name() before reaching here
         if not all(c.isalnum() or c == "_" for c in bookmark):
             raise ValueError(f"Unsafe bookmark name: {bookmark!r}")
         if db_alias:
@@ -96,12 +103,34 @@ class QueryBuilder:
         self.from_table = (table, alias)
         return self
 
-    def JOIN(self, table, alias=None, on: str = None, to=None, kind="INNER"):
-        if on is None:
-            raise ValueError(f"JOIN on table '{table}' requires an 'on' column")
+    def JOIN(
+        self, table, alias=None, on: str = None, to=None, kind="INNER",
+        condition: str | None = None,
+    ):
+        """
+        Joins a table using a shared column name or an explicit SQL condition.
+
+        Args:
+            table (str): table to join
+            alias (str, optional): alias for the joined table
+            on (str, optional): column name shared by both tables
+            to (str, optional): table to join against when using on
+            kind (str): join type, defaults to INNER
+            condition (str, optional): SQL condition using the query's table aliases,
+                used instead of on and to
+
+        Returns:
+            QueryBuilder: the same query, modified
+        """
+        if condition is None and on is None:
+            raise ValueError(f"JOIN on table '{table}' requires an 'on' column or condition")
+        if condition is not None and (on is not None or to is not None):
+            raise ValueError("Use either condition or on/to for a JOIN")
         if alias:
             alias = self._add_alias(table, alias)
-        if to:
+        if condition is not None:
+            join_on = condition
+        elif to:
             join_on = self.aliased(to) + "." + on + "=" + alias + "." + on
         else:
             join_on = (

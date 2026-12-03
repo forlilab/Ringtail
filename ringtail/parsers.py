@@ -8,7 +8,7 @@ import os
 import gzip
 import json
 import traceback
-from typing import Union, NamedTuple
+from typing import Union
 from collections import defaultdict
 import numpy as np
 from .exceptions import (
@@ -22,58 +22,9 @@ logger = get_logger(__name__)
 from rdkit import Chem
 from meeko import PDBQTMolecule, RDKitMolCreate
 from .interactions import find_interactions, make_interaction_finder
+from .types import PoseRecord, dicts_to_interaction_records, dict_to_pose_record, results_row
 
 
-class PoseRecord(NamedTuple):
-    receptor: object = None
-    pose_rank: object = None
-    run_number: object = None
-    cluster_rmsd: object = 0
-    reference_rmsd: object = 0
-    docking_score: object = 0
-    leff: object = 0
-    delta: object = 0
-    energies_inter: object = 0
-    energies_vdw: object = 0
-    energies_electro: object = 0
-    energies_flexlig: object = 0
-    energies_flexlr: object = 0
-    energies_intra: object = 0
-    energies_torsional: object = 0
-    unbound_energy: object = 0
-    num_interactions: object = 0
-    num_hb: object = 0
-    cluster_size: object = 1
-    pose_coordinates: object = None
-    flexible_res_coordinates: object = "[]"
-    ligname: object = None
-
-
-class InteractionRecord(NamedTuple):
-    ligname: object
-    run_number: object
-    pose_rank: object
-    type: object
-    chain: object
-    residue: object
-    resid: object
-    recname: object
-    recid: object
-
-
-def _dicts_to_interaction_records(interactions: list) -> list:
-    """Convert deduplicated interaction dicts to InteractionRecords."""
-    return [InteractionRecord(**d) for d in interactions]
-
-
-def _dict_to_pose_record(d: dict) -> PoseRecord:
-    """Convert a pose dict to a PoseRecord, ignoring any extra keys."""
-    return PoseRecord(*(d[f] for f in PoseRecord._fields))
-
-
-def results_row() -> dict:
-    """Return a dict of default pose field values, derived from PoseRecord."""
-    return PoseRecord()._asdict()
 
 
 def _open_fn_and_name(fname: str) -> tuple:
@@ -300,7 +251,7 @@ class VinaMoleculeSupplier:
             }
         )
         results_rows = [
-            _dict_to_pose_record(dict(zip(results_dict.keys(), values)))
+            dict_to_pose_record(dict(zip(results_dict.keys(), values)))
             for values in zip(*results_dict.values())
         ]
 
@@ -308,7 +259,7 @@ class VinaMoleculeSupplier:
             "ligands": [ligand_row],
             "receptor": generate_receptor_row(receptor_dict),
             "poses": results_rows,
-            "interactions": _dicts_to_interaction_records(interaction_rows),
+            "interactions": dicts_to_interaction_records(interaction_rows),
         }
 
 
@@ -353,11 +304,13 @@ class ADGPUMoleculeSupplier:
         heavy_atoms = mol.GetNumHeavyAtoms()
         results_dict.update(
             {
-                "leff": [round(x / heavy_atoms, 2) for x in results_dict["docking_score"]],
+                "leff": [
+                    round(x / heavy_atoms, 2) for x in results_dict["docking_score"]
+                ],
                 # plain float lists; serialized per dialect by the storage manager
                 "pose_coordinates": [
                     coordinate.tolist() for coordinate in poses_coordinates
-                ]
+                ],
             }
         )
 
@@ -481,7 +434,7 @@ class ADGPUMoleculeSupplier:
             "ligands": [ligand_row],
             "poses": results_rows,
             "receptor": receptor_row,
-            "interactions": _dicts_to_interaction_records(
+            "interactions": dicts_to_interaction_records(
                 generate_interaction_tuples(interaction_dicts)
             ),
         }
@@ -886,17 +839,15 @@ def process_docked_mol(
     interaction_rows = []
     results_dict = results_row() if add_default_columns else {}
     n_heavy = mol.GetNumHeavyAtoms()
-    mol, mol_properties = prepare_mol_for_database(
+    mol, mol_properties, custom_properties = prepare_mol_for_database(
         mol, store_properties=["docking_score", "pose_rank"]
     )
     ligand_row = [
         ligname,
         smiles,
         mol.ToBinary(
-            Chem.PropertyPickleOptions.MolProps
-            | Chem.PropertyPickleOptions.AtomProps
-            | Chem.PropertyPickleOptions.BondProps
-        ),
+            Chem.PropertyPickleOptions.AtomProps | Chem.PropertyPickleOptions.BondProps
+        ),  # not storing atom or bond properties explicitly so they are pickled with mol
     ]
 
     results_dict.update(mol_properties)
@@ -912,6 +863,8 @@ def process_docked_mol(
             f"is not a valid docking result. "
             f"Properties present: {sorted(mol.GetPropNames()) or 'none'}."
         )
+    if results_dict.get("pose_rank") is None:
+        results_dict["pose_rank"] = 1
     results_dict.update(
         {
             "ligname": ligname,
@@ -932,10 +885,6 @@ def process_docked_mol(
                 {
                     "ligname": ligname,
                     "run_number": run_number,
-                    # The real rank, read out of the molecule's properties above. A
-                    # hardcoded 1 here resolved every pose of a ligand to that ligand's
-                    # first pose, so rank 1 collected everyone's interactions and the
-                    # rest were stored with none.
                     "pose_rank": results_dict["pose_rank"],
                 },
                 single_pose_coordinate,
@@ -948,12 +897,21 @@ def process_docked_mol(
         results_dict.update(
             {"num_interactions": num_interactions[0], "num_hb": num_hb[0]}
         )
+    if custom_properties:
+        custom_properties.update(
+            {
+                "ligname": ligname,
+                "run_number": run_number,
+                "pose_rank": results_dict["pose_rank"],
+            }
+        )
 
     return {
         "ligands": [ligand_row],
-        "poses": [_dict_to_pose_record(results_dict)],
-        "interactions": _dicts_to_interaction_records(interaction_rows),
+        "poses": [dict_to_pose_record(results_dict)],
+        "interactions": dicts_to_interaction_records(interaction_rows),
         "receptor": [],
+        "custom_data": [custom_properties] if custom_properties else [],
     }
 
 
@@ -993,7 +951,7 @@ def generate_ligand_data_list_from_pdbqt_dlg(
     # return the whole list with conformers if requested
     rdkit_mol = RDKitMolCreate.from_pdbqt_mol(pdbqt_mol, only_hs_with_coords=True)[0]
 
-    rdkit_mol, properties = prepare_mol_for_database(rdkit_mol)
+    rdkit_mol, properties, _ = prepare_mol_for_database(rdkit_mol)
     pose_coordinates = properties.get("pose_coordinates")
     smiles = Chem.MolToSmiles(rdkit_mol)
     ligand_rdbin = rdkit_mol.ToBinary(
@@ -1009,7 +967,7 @@ def generate_ligand_data_list_from_pdbqt_dlg(
 
 def prepare_mol_for_database(
     mol: Chem.Mol, store_properties: list = None
-) -> tuple[Chem.Mol, dict]:
+) -> tuple[Chem.Mol, dict, dict]:
     """
     In this method right now the pose coordinates assumes one or more conformers,
     while the property assumes only one mol with non-list property
@@ -1038,7 +996,11 @@ def prepare_mol_for_database(
                 mol.ClearProp(prop_name)
             else:
                 properties.update({db_column: _read_deprecated_prop(mol, db_column)})
-    return mol, properties
+    # Collect remaining properties even when no standard properties were requested.
+    custom_props = mol.GetPropsAsDict(
+        includePrivate=False, includeComputed=False, autoConvertStrings=True
+    )
+    return mol, properties, custom_props
 
 
 def _read_deprecated_prop(mol: Chem.Mol, db_column: str):

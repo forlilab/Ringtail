@@ -62,8 +62,8 @@ class InteractionFinder:
     sources produce the same triple.
 
     Attributes:
-        hb_cutoff (float): cutoff for hydrogen-bond interactions in ångströms
-        vdw_cutoff (float): cutoff for van der Waals interactions in ångströms
+        hb_cutoff (float): cutoff for hydrogen-bond interactions in Ångströms
+        vdw_cutoff (float): cutoff for van der Waals interactions in Ångströms
     """
 
     def __init__(self, receptor, hb_cutoff: float, vdw_cutoff: float):

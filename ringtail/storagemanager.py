@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 #
-# Ringtail storage adaptors
+# Ringtail storage adaptor
 #
 
 import time
@@ -9,7 +9,6 @@ import json
 import os.path
 import re
 from abc import ABC, abstractmethod
-from pathlib import Path
 import numpy as np
 import pandas as pd
 from .logutils import get_logger
@@ -26,7 +25,7 @@ from .util import db_alias_from_path, numlist2str
 import sys
 from signal import signal, SIGINT
 from rdkit import Chem
-from typing import Any, Union, ClassVar, NamedTuple
+from typing import Any, ClassVar
 from ._version import __version__
 from packaging.version import Version
 from .filters import Filters
@@ -40,14 +39,13 @@ from .exceptions import (
 )
 from .clustermanager import *
 from .querybuilder import QueryBuilder
+from .types import PoseData
 from .schema import (
-    NUMERIC_TYPES,
+    NUMERIC_SQL_TYPES,
     NO_FLEXRES_JSON,
     OUTFIELD_BY_TABLE,
     CANDIDATES_SUBQ,
     CANDIDATES_NAME,
-    LIGANDS_ONLY_COLS,
-    TABLE_SCHEMAS,
     LIGANDS_SCHEMA,
     RESULTS_SCHEMA,
     DB_PROPERTIES_SCHEMA,
@@ -61,42 +59,21 @@ from .schema import (
     RECEPTORS_SCHEMA,
     STATUS_TABLE_SCHEMA,
     POSE_COMMENTS_SCHEMA,
+    CUSTOM_POSE_DATA_SCHEMA,
+    CUSTOM_LIGAND_DATA_SCHEMA,
     MINIMIZED_COLUMNS,
     ROW_ID_OWNERS,
     ROW_ID_TABLES,
     SCHEMA_VERSION_SCHEMA,
     SCHEMA_VERSION,
-    SQLITE_TYPES,
-    DUCKDB_TYPES,
     build_create_table,
 )
 from collections import defaultdict
-from contextlib import contextmanager
-from datetime import datetime, timezone
-
-
-class PoseData(NamedTuple):
-    """Row returned by StorageManager.fetch_rdkit_pose_properties.
-
-    Optional fields are populated only when the corresponding flag is passed to
-    the fetch: flexres_coordinates is None unless include_flexres=True, and
-    comment is '' unless include_comment=True (and the Pose_comments table exists).
-    """
-
-    pose_id: int
-    rdmol: object
-    ligname: str
-    docking_score: object
-    leff: object
-    pose_coordinates: object
-    pose_rank: object
-    flexres_coordinates: object = None
-    comment: str = ""
 
 
 class StorageManager(ABC):
     """Base class for a generic virtual screening database object.
-    This class holds some of the common API for StorageManager child classes. 
+    This class holds some of the common API for StorageManager child classes.
     Each child class will implement their own functions to write to and read from the database
 
     The current schema version lives in schema.SCHEMA_VERSION and is stamped into
@@ -106,23 +83,11 @@ class StorageManager(ABC):
         active_connection (bool): if there is a current open connection to database
         keyboard_interrupt_allowed (bool): if Ctrl+Z will work, for example not supported in a GUI
         QueryBuilder: dialect of querybuilder
-        _filtered_poses_has_ligand_id (bool): flag that optimizes handling of filtered poses for sqlite vs duckdb
     """
 
     QueryBuilder = QueryBuilder
 
-    # Whether Filtered_poses carries a denormalized ligand_id column. SQLite sets
-    # this True so passing-ligand counts are a single-table COUNT(DISTINCT) instead
-    # of a costly JOIN into the row-store Results table. DuckDB leaves it False
-    # (its columnar count-JOIN is cheap) so existing DuckDB databases stay valid.
-    _filtered_poses_has_ligand_id: ClassVar[bool] = False
-
     dialect: ClassVar[str]
-    # replay record of the public call currently creating bookmarks, see recording_call
-    _call_record: Union[dict, None] = None
-    # whether the Filters table has been checked for the replay columns, see
-    # ensure_filters_columns
-    _filters_columns_checked: bool = False
 
     # region setup
     def __init__(self):
@@ -174,6 +139,131 @@ class StorageManager(ABC):
 
     # region public api
 
+    def get_pose_comment(self, pose_id: int) -> str | None:
+        """
+        Gets the comment for a pose.
+
+        Args:
+            pose_id (int): pose to get the comment for
+
+        Returns:
+            str | None: comment, or None if no comment or comment table exists
+        """
+        if not self._is_table("Pose_comments"):
+            return None
+
+        query = self.QueryBuilder()
+        query.SELECT("comment").FROM("Pose_comments")
+        query.WHERE("pose_id = ?", pose_id)
+        row = self.db_query(*query.build()).fetchone()
+        return row[0] if row else None
+
+    def set_pose_comment(self, pose_id: int, comment: str) -> None:
+        """
+        Sets the comment for a pose, or removes it if empty.
+
+        Args:
+            pose_id (int): pose to update
+            comment (str): comment to store
+        """
+        self.ensure_gui_tables()
+        query = self.QueryBuilder()
+
+        if comment:
+            query.INSERT_INTO("Pose_comments", "pose_id", "comment")
+            sql = (
+                query.build()[0]
+                + " ON CONFLICT(pose_id) DO UPDATE SET comment = excluded.comment"
+            )
+            self.db_query(sql, (pose_id, comment))
+        else:
+            query.DELETE_FROM("Pose_comments").WHERE("pose_id = ?", pose_id)
+            self.db_query(*query.build())
+
+        self.conn.commit()
+
+    def create_transaction_tracking_table(self, table_name: str = "tracking_table"):
+        """
+        Creates a table to track pose ids to which are part of a multiple transaction
+        database operation, which may occur over multiple commits and database connections.
+
+        Args:
+            table_name (str, optional): Name of the table. Defaults to "tracking_table".
+        """
+        if self._is_table(table_name):
+            logger.info(
+                "Interaction calculations have been started in a previous "
+                "database connection, and not yet finished."
+            )
+
+        table_sql = f"""
+            CREATE TABLE IF NOT EXISTS {self._safe_quoting(table_name)} (
+                pose_id INTEGER,
+                hb_cutoff DOUBLE,
+                vdw_cutoff DOUBLE,
+                FOREIGN KEY (pose_id) REFERENCES Results(pose_id)
+            );
+        """
+        self.db_query(table_sql, commit=True)
+
+    def pose_row_in_table(self, table: str, pose_id: int) -> int | None:
+        """
+        Gets the paging key of a pose in a table or selection.
+
+        Args:
+            table (str): table, bookmark, or Candidates
+            pose_id (int): pose to locate
+
+        Returns:
+            int | None: paging key, or None if the pose is not in the selection
+        """
+        query = self.QueryBuilder()
+        if self.is_bookmark(table):
+            key = "pose_id" if self.dialect == "sqlite" else "rowid"
+            query.SELECT(key).FROM("Filtered_poses").WHERE(
+                "filter_id = (SELECT filter_id FROM Filters WHERE name = ?)",
+                table,
+            )
+        elif self._is_candidates_table(table):
+            query.SELECT("rowid").FROM("Results")
+            self._apply_table_filter(query, table)
+        else:
+            query.SELECT("rowid").FROM(self._safe_quoting(table))
+
+        query.WHERE("pose_id = ?", pose_id)
+        row = self.db_query(*query.build()).fetchone()
+        return row[0] if row else None
+
+    def get_starting_rowid(self, table: str) -> int | None:
+        """
+        Gets the lowest paging key in a table or selection.
+
+        Args:
+            table (str): table, bookmark, or Candidates
+
+        Returns:
+            int | None: lowest paging key, or None if empty or not found
+        """
+        query = self.QueryBuilder()
+
+        if self._is_table(table):
+            query.SELECT("MIN(rowid)").FROM(self._safe_quoting(table))
+        elif self.is_bookmark(table):
+            key = "pose_id" if self.dialect == "sqlite" else "rowid"
+            query.SELECT(f"MIN({key})").FROM("Filtered_poses").WHERE(
+                "filter_id = (SELECT filter_id FROM Filters WHERE name = ?)",
+                table,
+            )
+        elif self._is_candidates_table(table):
+            query.SELECT("MIN(rowid)").FROM("Results")
+            self._apply_table_filter(query, table)
+        else:
+            logger.error(f"Table -{table}- does not exist in the database.")
+            return None
+
+        return self.db_query(*query.build()).fetchone()[0]
+
+
     def insert_data(self, docking_data: dict, duplicate_handling: str = None):
         """Inserts data from all arrays returned from results manager. Can have one or more ligands in docking_data
 
@@ -188,9 +278,12 @@ class StorageManager(ABC):
         if interaction_data:
             self._insert_interaction_index_rows(interaction_data)
         poses = docking_data.get("poses", None)
+        custom_data = docking_data.get("custom_data", None)
         if poses:
             # interactions has ligname and pose rank
-            self._insert_docking_data(poses, interaction_data, duplicate_handling)
+            self._insert_docking_data(
+                poses, interaction_data, custom_data, duplicate_handling
+            )
         self.conn.commit()
 
     def post_insert_interactions(
@@ -287,9 +380,6 @@ class StorageManager(ABC):
         if input_bookmark is None:
             input_bookmark = "Results"
 
-        # one shape goes into the Filters table regardless of how the user filtered: a flat
-        # specification serializes to the bare leaf dict earlier versions wrote, a nested
-        # one to the tree, and Filters.from_dict reads either back
         self._populate_filter_tables(
             name=output_bookmark,
             query=filter_query,
@@ -303,6 +393,139 @@ class StorageManager(ABC):
 
         return count
 
+    def fetch_cluster_options(self, ligname: str) -> list[tuple]:
+        """
+        Gets clustering sessions that contain one or more poses of the ligand.
+
+        Args:
+            ligname (str): ligand name
+
+        Returns:
+            list[tuple]: list of (cluster_id, cluster_window, name)
+        """
+        membership = self.QueryBuilder()
+        membership.SELECT("PC.cluster_id").FROM("Pose_clusters", "PC")
+        membership.JOIN("Results", "R", "pose_id", "Pose_clusters")
+        membership.JOIN("Ligands", "L", "ligand_id", "Results")
+        membership.WHERE("L.ligname = ?", ligname)
+        membership_sql, params = membership.build()
+
+        query = self.QueryBuilder()
+        query.SELECT(
+            "C.cluster_id", "C.cluster_window", "C.name"
+        ).FROM("Clusters", "C")
+        query.WHERE(f"C.cluster_id IN ({membership_sql})", *params)
+        query.ORDER_BY("C.cluster_id")
+
+        return self.db_query(*query.build()).fetchall()
+
+    def fetch_clustered_similars(
+        self, ligname: str, cluster_id: int
+    ) -> tuple[list, str, str]:
+        """
+        Gets ligands sharing a cluster group with the given ligand.
+
+        Args:
+            ligname (str): ligand to find similar ligands for
+            cluster_id (int): clustering session to search within
+
+        Returns:
+            tuple[list, str, str]: (ligands, bookmark_name, cluster_name)
+
+        Raises:
+            OptionError: if the clustering session does not exist or the ligand
+                has no poses in it
+        """
+        query = self.QueryBuilder()
+        query.SELECT("name").FROM("Clusters").WHERE(
+            "cluster_id = ?", cluster_id
+        )
+        row = self.db_query(*query.build()).fetchone()
+        if row is None:
+            raise OptionError(f"Clustering session {cluster_id} does not exist.")
+        cluster_name = row[0].replace(".", "p")
+
+        query = self.QueryBuilder()
+        query.SELECT("DISTINCT PC.cluster_group").FROM("Pose_clusters", "PC")
+        query.JOIN("Results", "R", "pose_id", "Pose_clusters")
+        query.JOIN("Ligands", "L", "ligand_id", "Results")
+        query.WHERE("PC.cluster_id = ?", cluster_id)
+        query.WHERE("L.ligname = ?", ligname)
+        groups = [row[0] for row in self.db_query(*query.build()).fetchall()]
+
+        if not groups:
+            raise OptionError(
+                f"Ligand '{ligname}' has no poses in clustering session {cluster_id}."
+            )
+
+        placeholders = ",".join("?" for _ in groups)
+        query = self.QueryBuilder()
+        query.SELECT("DISTINCT L.ligname").FROM("Pose_clusters", "PC")
+        query.JOIN("Results", "R", "pose_id", "Pose_clusters")
+        query.JOIN("Ligands", "L", "ligand_id", "Results")
+        query.WHERE("PC.cluster_id = ?", cluster_id)
+        query.WHERE(f"PC.cluster_group IN ({placeholders})", *groups)
+        ligands = self.db_query(*query.build()).fetchall()
+
+        bookmark_name = f"similar_{ligname}_{cluster_name}"
+        return ligands, bookmark_name, cluster_name
+
+    def table_length(self, table: str, distinct_column: str = None) -> int:
+        """
+        Gets the number of rows or distinct values in a table or pose selection.
+
+        Args:
+            table (str): table name, bookmark, status table, or Candidates
+            distinct_column (str, optional): column whose distinct values to count.
+                Pose selections support queryable columns, including custom properties.
+
+        Returns:
+            int: number of rows, or distinct non-null values
+
+        Raises:
+            OptionError: if the selection or column is not valid
+        """
+        physical_table = (
+            self._is_table(table)
+            and table.lower() != "results"
+            and not self._is_statustable(table)
+            and not self._is_candidates_table(table)
+        )
+
+        field = None
+        if physical_table:
+            query = self.QueryBuilder().FROM(self._safe_quoting(table))
+            if distinct_column is not None:
+                columns = {
+                    name.lower(): name
+                    for name in self.fetch_dynamic_table_column_names(table)
+                }
+                column = columns.get(distinct_column.lower())
+                if column is None:
+                    raise OptionError(
+                        f"Column '{distinct_column}' not found in table '{table}'."
+                    )
+                field = self._safe_quoting(column)
+        else:
+            sources = {}
+            if distinct_column is not None:
+                column_to_table = self.get_queryable_columns()
+                source = column_to_table.get(distinct_column.lower())
+                if source is None:
+                    raise OptionError(
+                        f"Column '{distinct_column}' not found in any queryable table."
+                    )
+                sources[distinct_column] = source
+
+            query, fields = self._prepare_column_query(sources, table)
+            if distinct_column is not None:
+                field = fields[distinct_column]
+
+        query.SELECT(
+            "COUNT(*)" if field is None else f"COUNT(DISTINCT {field})"
+        )
+        return self.db_query(*query.build()).fetchone()[0]
+    
     def get_all_bookmark_names(
         self, db_name: str = None, db_path: str = None
     ) -> list[str]:
@@ -344,21 +567,12 @@ class StorageManager(ABC):
         Returns:
             list: of dependent bookmark names
         """
-        cur = self.conn.execute(
-            "SELECT name FROM Filters WHERE LOWER(filter_window) = ?",
-            (bookmark_name.lower(),),
-        )
-        return [row[0].lower() for row in cur.fetchall()]
+        query = self.QueryBuilder()
+        query.SELECT("name").FROM("Filters")
+        query.WHERE("LOWER(filter_window) = ?", bookmark_name.lower())
 
-    #: Filters fields that select on interactions. hb_count is listed separately from
-    #: the interaction lists because 0 is a real criterion for it ("no hydrogen bonds"),
-    #: so it counts as set whenever it is not None rather than whenever it is truthy.
-    _INTERACTION_FILTER_LISTS = (
-        "vdw_interactions",
-        "hb_interactions",
-        "reactive_interactions",
-        "react_any",
-    )
+        rows = self.db_query(*query.build()).fetchall()
+        return [row[0].lower() for row in rows]
 
     def fetch_bookmarks_with_interaction_filters(self) -> list[str]:
         """
@@ -380,13 +594,19 @@ class StorageManager(ABC):
         Returns:
             list: names of bookmarks filtered on any interaction criterion
         """
+        _interaction_filters = (
+            "vdw_interactions",
+            "hb_interactions",
+            "reactive_interactions",
+            "react_any",
+        )
 
         def uses_interactions(node) -> bool:
             if isinstance(node, dict):
                 for key, value in node.items():
                     if key == "hb_count" and value is not None:
                         return True
-                    if key in self._INTERACTION_FILTER_LISTS and value:
+                    if key in _interaction_filters and value:
                         return True
                     if key == "cluster_type" and str(value).lower() == "ifp":
                         return True
@@ -396,9 +616,9 @@ class StorageManager(ABC):
                 return any(uses_interactions(item) for item in node)
             return False
 
-        rows = self.conn.execute(
-            "SELECT name, filters, filter_window FROM Filters"
-        ).fetchall()
+        query = self.QueryBuilder()
+        query.SELECT("name", "filters", "filter_window").FROM("Filters")
+        rows = self.db_query(*query.build()).fetchall()
         affected = set()
         for name, filters, _ in rows:
             if not filters:
@@ -447,13 +667,13 @@ class StorageManager(ABC):
             return 0
         filter_id = filter_row[0]
         if grouped_by_ligand:
-            if self._filtered_poses_has_ligand_id:
-                # SQLite: ligand_id is denormalized into Filtered_poses — single-table count
+            if self.dialect == "sqlite":
+                # SQLite: ligand_id is denormalized into Filtered_poses
                 return self.conn.execute(
                     "SELECT COUNT(DISTINCT ligand_id) FROM Filtered_poses WHERE filter_id = ?",
                     (filter_id,),
                 ).fetchone()[0]
-            # DuckDB: columnar JOIN to Results reads only the ligand_id column — cheap
+            # DuckDB: columnar JOIN to Results reads only the ligand_id column
             return self.conn.execute(
                 "SELECT COUNT(DISTINCT R.ligand_id) FROM Filtered_poses FP "
                 "JOIN Results R ON R.pose_id = FP.pose_id WHERE FP.filter_id = ?",
@@ -508,61 +728,6 @@ class StorageManager(ABC):
         logger.info(
             f"The bookmark {bookmark_name} and its associated filter data has been deleted."
         )
-
-    @contextmanager
-    def recording_call(self, method: str, kwargs: dict):
-        """Record which public call is creating bookmarks, so each bookmark row it
-        writes stores a replayable definition and a shared call_id. A call made from
-        inside another recorded call (e.g. filter clustering its result) belongs to
-        the outer call.
-
-        Args:
-            method (str): RingtailCore method name, e.g. "filter"
-            kwargs (dict): the arguments that determine the selection
-        """
-        if self._call_record is not None:
-            yield
-            return
-        self._call_record = {
-            "definition": json.dumps({"method": method, "kwargs": kwargs}, default=str),
-            "call_id": None,  # allocated per database by the first bookmark written
-        }
-        try:
-            yield
-        finally:
-            self._call_record = None
-
-    def ensure_filters_columns(self) -> list[str]:
-        """Add the Filters columns of the current schema that an older 3.0.0
-        pre-release database lacks. Idempotent.
-
-        Returns:
-            list[str]: names of the columns that were added
-        """
-        if not self._is_table(FILTERS_SCHEMA.name):
-            return []
-        existing = {
-            row[0].lower()
-            for row in self.db_query(
-                "SELECT name FROM pragma_table_info('Filters')"
-            ).fetchall()
-        }
-        type_map = SQLITE_TYPES if self.dialect == "sqlite" else DUCKDB_TYPES
-        added = []
-        for col_name, col in FILTERS_SCHEMA.columns.items():
-            if col_name.lower() in existing:
-                continue
-            # no DEFAULT: SQLite cannot ADD COLUMN with a non-constant default, and
-            # rows written before the column existed have no creation time anyway
-            self.db_query(
-                f"ALTER TABLE Filters ADD COLUMN {col_name} {type_map[col.sql_type]}"
-            )
-            added.append(col_name)
-        if added:
-            self.conn.commit()
-            logger.info(f"Added Filters columns: {', '.join(added)}")
-        self._filters_columns_checked = True
-        return added
 
     def has_filter_data(self) -> bool:
         """Whether the database holds any bookmarks/filters or clusterings.
@@ -665,7 +830,7 @@ class StorageManager(ABC):
         )
         union_cols = (
             "DISTINCT pose_id, ligand_id"
-            if self._filtered_poses_has_ligand_id
+            if self.dialect == "sqlite"
             else "DISTINCT pose_id"
         )
         query = self.QueryBuilder()
@@ -689,8 +854,8 @@ class StorageManager(ABC):
 
     def crossref_databases(
         self,
-        wanted_dbs: list[tuple[str, Union[str, None]]] = None,
-        unwanted_dbs: list[tuple[str, Union[str, None]]] = None,
+        wanted_dbs: list[tuple[str, str | None]] = None,
+        unwanted_dbs: list[tuple[str, str | None]] = None,
         bookmark_prefix: str = "crossref",
         alternative_database_names: dict = None,
     ) -> tuple[int, dict, dict]:
@@ -710,8 +875,8 @@ class StorageManager(ABC):
         the intersect/exclude be scoped by acceptance status as well as by bookmark.
 
         Args:
-            wanted_dbs (list[tuple[str, Union[str, None]]], optional): (database_path, scope) tuples, where scope is a bookmark, a status table, or None/"Results" for all results. Defaults to None.
-            unwanted_dbs (list[tuple[str, Union[str, None]]], optional): (database_path, scope) tuples to exclude, scoped the same way. Defaults to None.
+            wanted_dbs (list[tuple[str, str | None]], optional): (database_path, scope) tuples, where scope is a bookmark, a status table, or None/"Results" for all results. Defaults to None.
+            unwanted_dbs (list[tuple[str, str | None]], optional): (database_path, scope) tuples to exclude, scoped the same way. Defaults to None.
             bookmark_prefix (str, optional): prefix of the bookmark written in each wanted database. Defaults to "crossref".
             alternative_database_names (dict, optional):  {path: alt name}. Defaults to None.
 
@@ -724,11 +889,11 @@ class StorageManager(ABC):
             dict: "filter" {"wanted":[list of wanted dbs],"unwanted":[list of unwanted dbs]
         """
         alternative_database_names = alternative_database_names or {}
-        # Aliases must be unique per attached database. The file stem alone is not:
-        # screens are often all named output.db in separate folders, and DuckDB also
-        # names the primary database after its own stem, so it is reserved as well.
+        # Aliases must be unique per attached database, the file stem alone is not
         used_aliases = {"main", db_alias_from_path(self.db_file).lower()}
-        used_aliases.update(name.lower() for name in alternative_database_names.values())
+        used_aliases.update(
+            name.lower() for name in alternative_database_names.values()
+        )
 
         def _unique_alias(path: str) -> str:
             base = f"xref_{db_alias_from_path(path)}"
@@ -742,12 +907,17 @@ class StorageManager(ABC):
         # one alias per database, the first wanted database is this one
         aliases = {}
         entries = []
-        for kind, databases in (("wanted", wanted_dbs), ("unwanted", unwanted_dbs or [])):
+        for kind, databases in (
+            ("wanted", wanted_dbs),
+            ("unwanted", unwanted_dbs or []),
+        ):
             for path, scope in databases:
                 if not aliases:
                     aliases[path] = "main"
                 elif path not in aliases:
-                    aliases[path] = alternative_database_names.get(path) or _unique_alias(path)
+                    aliases[path] = alternative_database_names.get(
+                        path
+                    ) or _unique_alias(path)
                 entries.append((kind, aliases[path], path, scope))
 
         attached = []
@@ -764,7 +934,9 @@ class StorageManager(ABC):
                     or self._is_candidates_table(scope)
                 ):
                     continue
-                bookmarks = self.get_all_bookmark_names(None if alias == "main" else alias)
+                bookmarks = self.get_all_bookmark_names(
+                    None if alias == "main" else alias
+                )
                 if scope.lower() not in bookmarks:
                     raise OptionError(
                         f"{path or self.db_file} has no bookmark or status table named {scope!r}."
@@ -786,8 +958,12 @@ class StorageManager(ABC):
                 )
                 for name, (_, alias, _, scope) in zip(names, entries)
             ]
-            wanted = [name for name, entry in zip(names, entries) if entry[0] == "wanted"]
-            unwanted = [name for name, entry in zip(names, entries) if entry[0] == "unwanted"]
+            wanted = [
+                name for name, entry in zip(names, entries) if entry[0] == "wanted"
+            ]
+            unwanted = [
+                name for name, entry in zip(names, entries) if entry[0] == "unwanted"
+            ]
             wanted_joins = " ".join(
                 f"INNER JOIN {name} ON {wanted[0]}.ligname = {name}.ligname"
                 for name in wanted[1:]
@@ -795,7 +971,9 @@ class StorageManager(ABC):
             unwanted_cte = ""
             unwanted_where = ""
             if unwanted:
-                exclude_union = " UNION ".join(f"SELECT ligname FROM {name}" for name in unwanted)
+                exclude_union = " UNION ".join(
+                    f"SELECT ligname FROM {name}" for name in unwanted
+                )
                 unwanted_cte = f", unwanted AS ({exclude_union})"
                 unwanted_where = "WHERE i.ligname NOT IN (SELECT ligname FROM unwanted)"
             query = f"""
@@ -837,12 +1015,6 @@ class StorageManager(ABC):
                 )
             else:
                 with type(self)(path) as db:
-                    # same call, but call_id is numbered per database
-                    if self._call_record is not None:
-                        db._call_record = {
-                            "definition": self._call_record["definition"],
-                            "call_id": None,
-                        }
                     db._populate_filter_tables(
                         name=new_bookmark_name,
                         query=bookmark_query,
@@ -855,7 +1027,7 @@ class StorageManager(ABC):
 
     def cluster_data(
         self,
-        bookmark_name: Union[str, None],
+        bookmark_name: str | None,
         cluster_type: str = "mfp",
         cutoff: float = 0.5,
     ) -> tuple[str, int]:
@@ -876,7 +1048,9 @@ class StorageManager(ABC):
             OptionError: if cluster_type is not "mfp" or "ifp"
         """
         if cluster_type.lower() not in ("mfp", "ifp"):
-            raise OptionError(f"cluster_type must be 'mfp' or 'ifp', not {cluster_type!r}.")
+            raise OptionError(
+                f"cluster_type must be 'mfp' or 'ifp', not {cluster_type!r}."
+            )
         logger.debug("Preparing to cluster")
         time0 = time.perf_counter()
 
@@ -927,9 +1101,7 @@ class StorageManager(ABC):
             internal_name,
         )
         clustered_cols = (
-            ["pose_id", "ligand_id"]
-            if self._filtered_poses_has_ligand_id
-            else ["pose_id"]
+            ["pose_id", "ligand_id"] if self.dialect == "sqlite" else ["pose_id"]
         )
         clustered_poses = self.QueryBuilder()
         clustered_poses.SELECT(*clustered_cols).FROM("results").WHERE(
@@ -954,6 +1126,58 @@ class StorageManager(ABC):
         # index certain tables
         self._create_indices()
         logger.info("Database write session completed successfully.")
+    
+    def fetch_summary_data(
+        self,
+        columns: list[str] = ["docking_score", "leff"],
+        percentiles: list[int] = [1, 10],
+    ) -> dict:
+        """
+        Will collect summary data for the database: number of ligands, poses, unique interactions and interacting residues,
+        and min, max and percentile cutoffs for each numeric column in columns, including custom columns
+
+        Args:
+            columns (list[str]): columns to summarize, non-numeric columns are skipped with a warning
+            percentiles (list[int]): percentiles to calculate cutoffs for
+
+        Raises:
+            StorageError: if the database is empty
+
+        Returns:
+            dict: summary data
+        """
+        if self.db_empty():
+            raise StorageError("There is no data in the database.")
+
+        query = """
+        SELECT
+            (SELECT COUNT(ligand_id) FROM Ligands) AS num_ligands,
+            (SELECT COUNT(pose_id) FROM Results) AS num_poses,
+            (SELECT COUNT(interaction_id) FROM Interaction_indices) AS num_unique_interactions,
+            (SELECT COUNT(*)
+            FROM (SELECT DISTINCT interaction_type, rec_resid, rec_chain
+                    FROM Interaction_indices) residues
+            ) AS num_interacting_residues;"""
+        data = self.db_query(query).fetchone()
+        summary_data = {
+            "num_ligands": data[0],
+            "num_poses": data[1],
+            "num_unique_interactions": data[2],
+            "num_interacting_residues": data[3],
+        }
+
+        ranges = self.get_column_ranges(columns, None)
+        for col in columns:
+            if col not in ranges:
+                logger.warning(
+                    f"Requested column {col} is not a numeric Results or custom column and will not be used for the summary."
+                )
+                continue
+            summary_data[f"min_{col}"], summary_data[f"max_{col}"] = ranges[col]
+            for p in percentiles:
+                summary_data[f"{p}%_{col}"] = self._calc_percentile_cutoff(p, col)
+
+        return summary_data
 
     def merge_database(self, merging_db: str):
         """
@@ -987,10 +1211,17 @@ class StorageManager(ABC):
                 raise MergeError(
                     f"The receptors in the merging databases are not the same. \nThese databases cannot be merged."
                 )
+            conflicts = self._custom_column_conflicts(merging_db_alias)
+            if conflicts:
+                raise MergeError(
+                    f"Custom columns {', '.join(conflicts)} have different types in the two databases. These databases cannot be merged."
+                )
             logger.info(
                 "The two databases have compatible receptors. Merging will proceed."
             )
-            if not self.db_query(f"SELECT COUNT(*) FROM {merging_db_alias}.Results").fetchone()[0]:
+            if not self.db_query(
+                f"SELECT COUNT(*) FROM {merging_db_alias}.Results"
+            ).fetchone()[0]:
                 raise MergeError(f"{merging_db} has no results to merge.")
 
             # add to merging table the absolute path
@@ -1011,6 +1242,11 @@ class StorageManager(ABC):
                 self.conn.commit()
                 logger.info("The 'Ligands' and 'Results' tables have been merged.")
 
+                # merge custom pose data, needs the pose_ids from the Results merge
+                if self._merge_custom_pose_data(merge_id):
+                    self.conn.commit()
+                    logger.info("The 'custom_pose_data' table has been merged.")
+
                 # merge Interactions and Interaction_indices tables
                 self._merge_interaction_tables(merge_id)
                 self.conn.commit()
@@ -1030,13 +1266,16 @@ class StorageManager(ABC):
             logger.info("The final database has been cleaned up, and indices rebuilt.")
 
     def last_row_ids(self) -> dict:
-        """Largest id of each growing table, so delete_rows_after can undo a failed write."""
+        """Largest id of each growing table, so delete_rows_after can undo a failed write.
+
+        Returns:
+            dict: _description_"""
         return {
             column: self._max_id(table, column) if self._is_table(table) else 0
             for column, table in ROW_ID_OWNERS.items()
         }
 
-    def delete_rows_after(self, last_ids: dict) -> None:
+    def delete_rows_after(self, last_ids: dict):
         """Rolls back, then deletes every row added after last_row_ids.
 
         Args:
@@ -1048,6 +1287,11 @@ class StorageManager(ABC):
                 self.db_query(
                     f"DELETE FROM {table} WHERE {column} > ?", (last_ids[column],)
                 )
+        # custom_pose_data is created on demand, so it is not in ROW_ID_TABLES
+        if self._is_table("custom_pose_data"):
+            self.db_query(
+                "DELETE FROM custom_pose_data WHERE pose_id > ?", (last_ids["pose_id"],)
+            )
         self.conn.commit()
 
     def complete_merging(self):
@@ -1072,17 +1316,33 @@ class StorageManager(ABC):
         Raises:
             StorageError:
         """
+        # a bookmark, status table, candidates or all results, checked before the new file exists
+        scope_poses = self._get_scope_poses_query(bookmark_name, "main")
         # create the database
         new_db = self.__class__(database_name)
         # make tables
         has_comments = self._is_table(POSE_COMMENTS_SCHEMA.name)
+        custom_columns = (
+            self.fetch_dynamic_table_column_names("custom_pose_data")
+            if self._is_table("custom_pose_data")
+            else {}
+        )
         with new_db:
             new_db._create_tables(commit=False)
             if has_comments:
-                # Pose_comments is created lazily by ensure_gui_tables rather than by
-                # _create_tables, so without this the subset has nowhere to put the
-                # comments and they are silently dropped.
+                # Pose_comments is created lazily
                 new_db.ensure_gui_tables()
+            if custom_columns:
+                # custom_pose_data is created lazily too, here with the same columns as this database
+                new_db._create_custom_pose_table()
+                new_db._update_custom_columns(
+                    "custom_pose_data",
+                    {
+                        name: sql_type
+                        for name, sql_type in custom_columns.items()
+                        if name.lower() != "pose_id"
+                    },
+                )
         logger.debug(f"Created a new database with empty tables: {database_name}.")
         # attach the incoming database
         alias = "subset"
@@ -1090,8 +1350,6 @@ class StorageManager(ABC):
         logger.debug(
             f"Database {database_name} attached to main database {self.db_file}."
         )
-        # a bookmark, status table, candidates or all results
-        scope_poses = self._get_scope_poses_query(bookmark_name, "main")
 
         # columns by name, since an upgraded database can hold them in another order
         def cols(schema) -> str:
@@ -1144,20 +1402,25 @@ class StorageManager(ABC):
         for status_table in ("Accepted", "Maybe", "Rejected"):
             if not self._is_table(status_table):
                 continue  # older database predating the status tables
-            self.db_query(
-                f"""
-        INSERT INTO {alias}.{status_table} ({cols(STATUS_TABLE_SCHEMA)})
-        SELECT {cols(STATUS_TABLE_SCHEMA)} FROM main.{status_table}
-        WHERE main.{status_table}.pose_id IN ({scope_poses});"""
-            )
+            self.db_query(f"""
+            INSERT INTO {alias}.{status_table} ({cols(STATUS_TABLE_SCHEMA)})
+            SELECT {cols(STATUS_TABLE_SCHEMA)} FROM main.{status_table}
+            WHERE main.{status_table}.pose_id IN ({scope_poses});""")
         logger.debug("Pose statuses have been copied into the new subset database.")
         if has_comments:
             comments = f"""
-        INSERT INTO {alias}.{POSE_COMMENTS_SCHEMA.name} ({cols(POSE_COMMENTS_SCHEMA)})
-        SELECT {cols(POSE_COMMENTS_SCHEMA)} FROM main.{POSE_COMMENTS_SCHEMA.name}
-        WHERE main.{POSE_COMMENTS_SCHEMA.name}.pose_id IN ({scope_poses});"""
+            INSERT INTO {alias}.{POSE_COMMENTS_SCHEMA.name} ({cols(POSE_COMMENTS_SCHEMA)})
+            SELECT {cols(POSE_COMMENTS_SCHEMA)} FROM main.{POSE_COMMENTS_SCHEMA.name}
+            WHERE main.{POSE_COMMENTS_SCHEMA.name}.pose_id IN ({scope_poses});"""
             self.db_query(comments)
             logger.debug("Pose comments have been copied into the new subset database.")
+        if custom_columns:
+            custom_cols = ", ".join(self._safe_quoting(name) for name in custom_columns)
+            self.db_query(f"""
+            INSERT INTO {alias}.custom_pose_data ({custom_cols})
+            SELECT {custom_cols} FROM main.custom_pose_data
+            WHERE main.custom_pose_data.pose_id IN ({scope_poses});""")
+            logger.debug("Custom pose data has been copied into the new subset database.")
         # receptor
         dbprop = f"""
         INSERT INTO {alias}.db_properties ({cols(DB_PROPERTIES_SCHEMA)})
@@ -1176,7 +1439,7 @@ class StorageManager(ABC):
             new_db._sync_auto_increment_state()
         logger.info(f"Subset database {database_name} has been successfully created.")
 
-    def fetch_pose_interactions(self, pose_ids) -> Union[list, dict]:
+    def fetch_pose_interactions(self, pose_ids) -> list | dict:
         """
         Fetch interaction parameters for one pose or a batch of poses.
 
@@ -1220,7 +1483,7 @@ class StorageManager(ABC):
     def get_bookmark_selection(
         self,
         bookmark_name: str,
-        selection: Union[list, str],
+        selection: list | str,
         group_by: str = None,
         order_results: str = None,
     ) -> str:
@@ -1229,12 +1492,12 @@ class StorageManager(ABC):
 
         Args:
             bookmark_name (str): bookmark name from which to get the passing poses
-            selection (Union[list, str]): what columns to have in the output query
-            group_by (str, optional): whether or not to group the output by a column
+            selection (list | str): what columns to have in the output query
+            group_by (str, optional): if set, gets the best passing pose per ligand
             order_results (str, optional): Whether or not to order by a column
 
         Raises:
-            OptionError: _description_
+            OptionError: if selection is '*' or the bookmark is not valid
 
         Returns:
             str: sql string that describes selection of data from bookmark
@@ -1243,22 +1506,29 @@ class StorageManager(ABC):
             raise OptionError(
                 "Output fields/columns cannot be 'all'/'*', please select one or more specific columns, or use the default."
             )
-        outfields_list = self._format_output_fields(selection, "R", "L")
-        # start formatting write query
-        query = self.QueryBuilder()
-        # select stuff from results where pose id in filter poses join ligands for extra fields
-        query.SELECT(*outfields_list).FROM("Results", "R").JOIN(
-            "Ligands", "L", "ligand_id"
-        ).WHERE(f"R.pose_id IN ({self._get_scope_poses_query(bookmark_name)})")
+        column_to_table = self.get_queryable_columns()
+        outfields = self._format_output_fields(selection)
+        sources = {col: column_to_table[col.lower()] for col in outfields}
+
+        # Include the ordering column's table even if the column is not selected.
+        order_column = None
+        if order_results and order_results.lower() in column_to_table:
+            order_column = order_results
+            sources[order_column] = column_to_table[order_column.lower()]
+
+        query, fields = self._prepare_column_query(sources, bookmark_name)
+        query.SELECT(*(fields[col] for col in outfields))
         if group_by:
-            query.WHERE(self._get_best_pose_per_ligand_condition(bookmark_name))
-        if order_results:
-            order_by = self._format_orderby(order_results)
-            if order_by:
-                query.ORDER_BY(order_by)
+            query.WHERE(
+                self._get_best_pose_per_ligand_condition(
+                    bookmark_name, results_alias="Results"
+                )
+            )
+        if order_column:
+            query.ORDER_BY(fields[order_column])
         return query.build()[0]
 
-    def to_dataframe(self, requested_data: str, table=True) -> pd.DataFrame:
+    def to_dataframe(self, requested_data: str, is_table=True) -> pd.DataFrame:
         """Returns a panda dataframe of table or query given as requested_data
 
         Args:
@@ -1268,7 +1538,7 @@ class StorageManager(ABC):
         Returns:
             pd.DataFrame: dataframe of requested data
         """
-        if table:
+        if is_table:
             query = self.QueryBuilder()
             if (
                 self.is_bookmark(requested_data)
@@ -1283,6 +1553,7 @@ class StorageManager(ABC):
         else:
             return self._execute_to_df(requested_data)
 
+    # TODO this is a method i think may have some duplication floating around
     def get_query_data_as_dicts(self, query: str) -> tuple[list[str], list[dict]]:
         """
         Will return data requested in an SQL-formatted query
@@ -1317,12 +1588,12 @@ class StorageManager(ABC):
             self._drop_existing_tables()
             logger.info("Tables in existing database were dropped.")
 
-    def get_previous_docking_mode(self) -> Union[None, str]:
+    def get_previous_docking_mode(self) -> str | None:
         """
         Checks the docking_mode last used in a database write session
 
         Returns:
-            Union[None, str]: docking_mode if any
+            str | None: docking_mode if any
         """
         if self.db_empty():
             return None
@@ -1421,27 +1692,28 @@ class StorageManager(ABC):
             datacount = 0
         return True if datacount == 0 else False
 
-    def get_range_of_e_le(self, table: str) -> tuple:
+    def get_column_ranges(
+        self, columns: list[str], table: str
+    ) -> dict[str, tuple[float | int | None, float | int | None]]:
         """
-        Get min and max of e/docking_score and ligand efficiency/le/leff/
+        Gets MIN and MAX of given column(s), including custom properties if they were inferred as numeric
+        at time of database write
 
         Args:
-            table (str): table limit data, e.g., either Results or a bookmark name
+            columns (list[str]): column names, non-numeric columns are left out
+            table (str): bookmark, status table, candidates, or None/"Results" for all results
 
         Returns:
-            tuple: e_min, e_max, le_min, le_max
+            dict[str, tuple[float | int | None, float | int | None]]: column:(min, max,)
         """
-
-        query = self.QueryBuilder()
+        query, fields = self._numeric_column_query(columns, table)
+        if not fields:
+            return {}
         query.SELECT(
-            "MIN(R.docking_score)",
-            "MAX(R.docking_score)",
-            "MIN(R.leff)",
-            "MAX(R.leff)",
-        ).FROM("Results", "R")
-        self._apply_table_filter(query, table)
-
-        return self.db_query(*query.build()).fetchall()[0]
+            *(f"{agg}({field})" for field in fields.values() for agg in ("MIN", "MAX"))
+        )
+        row = self.db_query(*query.build()).fetchone()
+        return {col: (row[2 * i], row[2 * i + 1]) for i, col in enumerate(fields)}
 
     def calculate_percentiles(
         self, column: str, num_bins: int, table: str
@@ -1461,137 +1733,87 @@ class StorageManager(ABC):
         Returns:
             tuple[list[int],list[float]]: list of percentiles as bins, and list of edge of each bin
         """
-
-        col_spec = RESULTS_SCHEMA.columns.get(column)
-        if col_spec is None or col_spec.sql_type not in NUMERIC_TYPES:
+        query, fields = self._numeric_column_query([column], table)
+        if not fields:
             raise OptionError(
                 f"Requested column {column} is not a numeric Results column, percentiles cannot be calculated."
             )
-        aggregate = "MIN" if column in MINIMIZED_COLUMNS else "MAX"
-        query = self.QueryBuilder()
-        query.SELECT(f"{aggregate}({column})").FROM("Results")
-        self._apply_table_filter(query, table)
-        query.GROUP_BY("ligand_id")
-        values = [val[0] for val in self.db_query(query.build()[0]).fetchall()]
+        aggregate = "MIN" if column.lower() in MINIMIZED_COLUMNS else "MAX"
+        query.SELECT(f"{aggregate}({fields[column]})").GROUP_BY("Results.ligand_id")
+
+        values = [
+            val[0]
+            for val in self.db_query(query.build()[0]).fetchall()
+            if val[0] is not None
+        ]
+        if not values:
+            raise OptionError(
+                f"No numeric values for {column!r} in selection {table!r}."
+            )
 
         bins = np.linspace(0, 100, num_bins + 1)
         bin_edges = np.percentile(values, bins)
         return bins, bin_edges
 
     def fetch_histogram_counts(
-        self, column: str, num_bins: int, bookmark_name: str
+        self, column: str, num_bins: int, table: str
     ) -> tuple[list[float], list[int]]:
-        """SQL-side histogram aggregation. Returns (bin_edges, counts) where
-        len(bin_edges) == num_bins + 1 and len(counts) == num_bins.
-
-        Raw SQL is used intentionally to avoid QueryBuilderDuck.GROUP_BY() wrapping
-        all SELECT items in ANY_VALUE(), which breaks computed-column aggregates.
+        """
+        Will count the poses in each of num_bins equal-width bins of a numeric column, including custom columns.
 
         Args:
-            column (str): numeric Results column (e.g. "docking_score", "leff")
-            num_bins (int): number of histogram bins
-            bookmark_name (str): bookmark, status table, or "Results"
+            column (str): numeric Results or custom column
+            num_bins (int): number of bins
+            table (str): bookmark, status table, candidates, or None/"Results" for all results
+
+        Raises:
+            OptionError: if column is not numeric, or table is not a valid selection
 
         Returns:
-            tuple[list[float], list[int]]: bin_edges and per-bin counts
+            tuple[list[float], list[int]]: num_bins + 1 bin edges and num_bins counts, both empty if there are no values
         """
-        col_spec = RESULTS_SCHEMA.columns.get(column)
-        if col_spec is None or col_spec.sql_type not in NUMERIC_TYPES:
-            raise OptionError(f"Column {column} is not a numeric Results column")
+        values, fields = self._numeric_column_query([column], table)
+        if not fields:
+            raise OptionError(
+                f"Requested column {column} is not a numeric Results column, cannot make a histogram."
+            )
+        field = fields[column]
+        values.SELECT(f"{field} AS val").WHERE(f"{field} IS NOT NULL")
+        values_sql, params = values.build()
 
-        # Build filtered base subquery via QueryBuilder + _apply_table_filter.
-        # base_params is always [] — all filter conditions embed values as SQL literals.
-        base_q = self.QueryBuilder()
-        base_q.SELECT(column).FROM("Results")
-        if bookmark_name and bookmark_name.lower() != "results":
-            self._apply_table_filter(base_q, bookmark_name)
-        base_q.WHERE(f"{column} IS NOT NULL")
-        base_sql, base_params = base_q.build()
-
-        row = self.db_query(
-            f"SELECT MIN({column}), MAX({column}) FROM ({base_sql}) sub", base_params
+        min_val, max_val, total = self.db_query(
+            f"SELECT MIN(val), MAX(val), COUNT(*) FROM ({values_sql}) sub", params
         ).fetchone()
-        if not row or row[0] is None:
+        if not total:
             return [], []
-        min_val, max_val = float(row[0]), float(row[1])
-        if max_val == min_val:
-            total = self.db_query(
-                f"SELECT COUNT(*) FROM ({base_sql}) sub", base_params
-            ).fetchone()[0]
+        min_val, max_val = float(min_val), float(max_val)
+        if min_val == max_val:
             return [min_val - 0.5, min_val + 0.5], [total]
         bin_width = (max_val - min_val) / num_bins
 
-        # Raw SQL kept for GROUP BY on computed column — avoids QueryBuilderDuck
-        # wrapping bin_idx in ANY_VALUE(), which breaks the aggregation.
-        #
-        # The maximum value lands one past the last bin: (max - min) / bin_width ==
-        # num_bins exactly. Clamping it here — rather than in Python — keeps the invariant
-        # that each bin appears exactly once in the result, so the max simply merges into
-        # the last bin (closed right edge, as numpy does). Folding it afterwards instead
-        # meant two groups mapped to the last index and the second overwrote the first,
-        # under-reporting the total, that showed up on filtered bookmarks, where many poses
-        # sit exactly on the filter threshold and so share the max value.
-        # CASE, not LEAST/MIN(a, b): those differ across SQLite and DuckDB.
-        last_bin = num_bins - 1
-        # in double precision the minimum gives exactly 0, float32 columns on DuckDB would not
-        position = f"(CAST({column} AS DOUBLE) - {min_val}) / {bin_width}"
-        # position is never negative, so SQLite's truncating CAST floors it; DuckDB's CAST rounds
+        # the minimum gives exactly 0 in double precision, a float32 column on DuckDB would not
+        position = f"(CAST(val AS DOUBLE) - {min_val}) / {bin_width}"
+        # position is never negative, so SQLite's truncating CAST floors it, DuckDB's CAST rounds
         if self.dialect == "duckdb":
             raw_bin = f"CAST(FLOOR({position}) AS INTEGER)"
         else:
             raw_bin = f"CAST({position} AS INTEGER)"
-        bin_sql = f"""
-            SELECT
-                CASE WHEN {raw_bin} > {last_bin} THEN {last_bin} ELSE {raw_bin} END AS bin_idx,
-                COUNT(*) AS cnt
-            FROM ({base_sql}) sub
-            GROUP BY bin_idx
-            ORDER BY bin_idx
-        """
-        rows = self.db_query(bin_sql, base_params).fetchall()
+        last_bin = num_bins - 1
+        # raw SQL, QueryBuilderDuck.GROUP_BY would wrap the bin expression in ANY_VALUE
+        # the maximum lands at num_bins, the CASE puts it in the last bin (closed right edge, like numpy)
+        rows = self.db_query(
+            f"""SELECT CASE WHEN {raw_bin} > {last_bin} THEN {last_bin} ELSE {raw_bin} END AS bin_idx,
+                COUNT(*)
+            FROM ({values_sql}) sub
+            GROUP BY bin_idx""",
+            params,
+        ).fetchall()
 
         counts = [0] * num_bins
-        for bin_idx, cnt in rows:
-            idx = int(bin_idx)
-            if 0 <= idx < num_bins:
-                counts[idx] = cnt
+        for bin_idx, count in rows:
+            counts[bin_idx] = count
         bin_edges = [min_val + i * bin_width for i in range(num_bins + 1)]
         return bin_edges, counts
-
-    def fetch_data_for_passing_results(
-        self, bookmark_name: str, outfields: Union[str, list], order_results: str = None
-    ) -> Any:
-        """Will return cursor with requested data for outfields for poses that passed filter in bookmark_name
-
-        Args:
-            bookmark_name (str): bookmark for which to retrieve data
-            outfields (Union[str, list]): columns to include
-            order_results (str, optional): if ordering by a column. Defaults to None.
-
-        Returns:
-            Any: cursor of data from passing data
-
-        Raises:
-            OptionError
-        """
-        outfields_list = self._format_output_fields(
-            outfields, ligands_alias="L", results_alias="R"
-        )
-
-        bookmark_selection = self._get_scope_poses_query(bookmark_name)
-
-        query = self.QueryBuilder()
-        query.SELECT(*outfields_list).FROM("Results", "R").WHERE(
-            f"R.pose_id IN ({bookmark_selection})"
-        ).WHERE(self._get_best_pose_per_ligand_condition(bookmark_name)).JOIN(
-            "ligands", "L", "ligand_id", "results"
-        )
-        if order_results:
-            order_by = self._format_orderby(order_results)
-            if order_by:
-                query.ORDER_BY(order_by)
-
-        return self.db_query(query.build()[0]).fetchall()
 
     def fetch_filters_from_bookmark(self, bookmark_name: str) -> dict:
         """Method that will retrieve filter values used to construct bookmark
@@ -1611,7 +1833,7 @@ class StorageManager(ABC):
 
         return json.loads(filters[0])
 
-    def fetch_receptor_object(self) -> Union[None, dict]:
+    def fetch_receptor_object(self) -> dict | None:
         """Returns all Receptor objects from database
 
         Returns:
@@ -1633,14 +1855,14 @@ class StorageManager(ABC):
             columns = ["recname", "receptor_object"]
         return dict(zip(columns, row)) if row else {}
 
-    def fetch_flexres_info(self, receptor: Union[str, int]) -> tuple[list, list]:
+    def fetch_flexres_info(self, receptor: str| int) -> tuple[list, list]:
         """fetch flexible residues names and atomname lists
 
         Always returns lists. The columns are decoded separately because databases from
         previous versions mix the spellings of "none" across them.
 
         Args:
-            receptor (Union[str, int]): receptor descriptor, either receptor_id or receptor name
+            receptor (str | int): receptor descriptor, either receptor_id or receptor name
 
         Returns:
             tuple[list, list]: (flexible_residues, flexres_atomnames)
@@ -1665,13 +1887,56 @@ class StorageManager(ABC):
             )
         return residues, atomnames
 
+    def fetch_custom_pose_properties(
+        self, pose_ids: int | list[int]
+    ) -> dict[int, dict[str, object]]:
+        """
+        Gets custom properties for the given poses, excluding missing values.
+
+        Args:
+            pose_ids (int | list[int]): one or more pose ids
+
+        Returns:
+            dict[int, dict[str, object]]: {pose_id: {property: value}}
+        """
+        if isinstance(pose_ids, int):
+            pose_ids = [pose_ids]
+        if not pose_ids or not self._is_table("custom_pose_data"):
+            return {}
+
+        columns = [
+            name
+            for name in self.fetch_dynamic_table_column_names("custom_pose_data")
+            if name.lower() != "pose_id"
+        ]
+        if not columns:
+            return {}
+
+        placeholders = ",".join("?" for _ in pose_ids)
+        query = self.QueryBuilder()
+        query.SELECT(
+            "pose_id",
+            *(self._safe_quoting(col) for col in columns),
+        ).FROM("custom_pose_data").WHERE(
+            f"pose_id IN ({placeholders})", *pose_ids
+        )
+
+        rows = self.db_query(*query.build()).fetchall()
+        return {
+            row[0]: {
+                col: value
+                for col, value in zip(columns, row[1:])
+                if value is not None
+            }
+            for row in rows
+        }
+
     def fetch_rdkit_pose_properties(
         self,
         pose_ids,
-        *,
         include_flexres: bool = False,
         include_comment: bool = False,
-    ) -> "list[PoseData]":
+    ) -> list[PoseData]:
         """
         Gets molecular data needed to create rdkit mols for the given pose(s), including
         ligand mol binary and name via a JOIN with Ligands.
@@ -1738,6 +2003,172 @@ class StorageManager(ABC):
                 )
             )
         return result
+    
+    def fetch_columns_from_table_as_dicts(
+        self, table: str, columns: list, length: int = None, starting_rowid: int = 0
+    ) -> tuple[list[str], list[dict]]:
+        """
+        Gets requested columns as dictionaries from a table or a selection of poses.
+        For Results, bookmarks, status tables and Candidates, joins tables as needed
+        to include custom properties and other requested columns.
+
+        Args:
+            table (str): table name, bookmark name, or Candidates
+            columns (list): column names to select. For pose selections, "*" includes
+                Results and custom columns, and "status" includes pose status.
+            length (int, optional): max rows to return. Defaults to None (all rows).
+            starting_rowid (int, optional): rowid lower bound. Defaults to 0.
+
+        Returns:
+            tuple[list[str], list[dict]]: column names and list of row dicts
+        """
+        if (
+            self._is_table(table)
+            and not self.is_bookmark(table)
+            and not self._is_statustable(table)
+            and table.lower() != "results"
+        ):
+            naive = self.QueryBuilder()
+            naive.SELECT(",".join(columns)).FROM(table)
+            if length:
+                naive.LIMIT(length)
+            if starting_rowid:
+                naive.WHERE(f"{table}.rowid >= {starting_rowid}")
+            return self.get_query_data_as_dicts(naive.build()[0])
+
+        column_to_table = self.get_queryable_columns()
+        include_status = any(col.lower() == "status" for col in columns)
+
+        data_cols = []
+        for col in columns:
+            if col.lower() == "status":
+                continue
+            if col == "*":
+                data_cols.extend(RESULTS_SCHEMA.columns)
+                data_cols.extend(
+                    name
+                    for name, source in column_to_table.items()
+                    if source == "custom_pose_data"
+                )
+            else:
+                data_cols.append(col)
+
+        sources = {}
+        for col in data_cols:
+            source = column_to_table.get(col.lower())
+            if source is None:
+                raise OptionError(f"Column '{col}' not found in any queryable table.")
+            sources[col] = source
+
+        query, fields = self._prepare_column_query(sources, table)
+        query.SELECT(*fields.values())
+
+        if include_status:
+            if self._is_statustable(table):
+                query.SELECT(f"'{table.lower()}' AS status")
+            else:
+                query.SELECT_STATUS()
+        if length:
+            query.LIMIT(length)
+        if starting_rowid:
+            query.WHERE(f"Results.rowid >= {starting_rowid}")
+        if length or starting_rowid:
+            query.ORDER_BY("Results.rowid")
+
+        return self.get_query_data_as_dicts(query.build()[0])
+
+    def fetch_pose_page(
+        self, table: str, length: int, starting_rowid: int = 0, reverse=False
+    ) -> dict[list[str], list]:
+        """
+        Gets a page of poses with status, comments, and a paging key.
+        Custom columns are included after leff and before the comment.
+
+        Args:
+            table (str): Results, bookmark, status table, or Candidates
+            length (int): maximum number of rows to return
+            starting_rowid (int): paging key to start from, inclusive
+            reverse (bool): whether to get rows in descending order
+
+        Returns:
+            dict: headers and data, with the paging key last in each row
+        """
+
+        if reverse:
+            where_operator = "<="
+        else:
+            where_operator = ">="
+        query = self.QueryBuilder()
+        query.FROM("Results", "R")
+
+        if table.lower() == "results":
+            rowid = "R.rowid"
+
+        elif self._is_statustable(table):
+            query.JOIN(table, "T", "pose_id")
+            rowid = "T.rowid"
+
+        elif self._is_candidates_table(table):
+            query.JOIN(CANDIDATES_SUBQ, "T", "pose_id")
+            rowid = "R.rowid"
+
+        elif self.is_bookmark(table):
+            query.JOIN("filtered_poses", "fp", "pose_id").JOIN(
+                "filters", "f", "filter_id", "filtered_poses"
+            ).WHERE("f.name = ?", table)
+            # SQLite's Filtered_poses is WITHOUT ROWID, pose_id is unique within a bookmark
+            rowid = "fp.rowid" if self.dialect == "duckdb" else "fp.pose_id"
+
+        else:
+            raise ValueError(
+                f"Table '{table}' is not a results table, status table, or bookmark."
+            )
+
+        if self._is_statustable(table):
+            query.SELECT(f"'{table.lower()}' AS status")
+        else:
+            query.SELECT_STATUS()
+
+        query.JOIN("Pose_comments", "Pc", "pose_id", kind="LEFT")
+        query.JOIN("Ligands", "L", "ligand_id", "Results")
+
+        column_to_table = self.get_queryable_columns()
+        custom_columns = [
+            name for name, source in column_to_table.items()
+            if source == "custom_pose_data" and name not in {"status", "comment"}
+        ]
+        if custom_columns:
+            query.JOIN("custom_pose_data", "CT", "pose_id", "Results", kind="LEFT")
+
+        ordered_columns = [
+            "rdmol", "ligname", "pose_rank", "docking_score", "leff",
+            *custom_columns,
+            "comment", "cluster_size", "cluster_rmsd", "num_hb", "receptor",
+            "run_number", "delta", "num_interactions", "unbound_energy",
+            "reference_RMSD", "energies_inter", "energies_vdw", "energies_electro",
+            "energies_flexlig", "energies_flexlr", "energies_intra", "energies_torsional","pose_id", 
+        ]
+        selected_columns = set()
+        for column in ordered_columns:
+            name = column.lower()
+            if name in selected_columns:
+                continue
+            selected_columns.add(name)
+            if name == "comment":
+                query.SELECT("COALESCE(Pc.comment, '') AS comment")
+            else:
+                source = query.aliased(column_to_table[name])
+                query.SELECT(f"{source}.{self._safe_quoting(column)}")
+
+        query.SELECT(rowid)
+        query.WHERE(
+            f"{rowid} {where_operator} ?", starting_rowid
+        ).ORDER_BY(rowid).LIMIT(length).DESC(reverse)
+
+        cursor = self.db_query(*query.build())
+        headers = [desc[0] for desc in cursor.description]
+        data = cursor.fetchall()
+        return {"headers": headers, "data": data}
 
     def fetch_tracked_cutoffs(self, track_table_name: str):
         """
@@ -1762,22 +2193,14 @@ class StorageManager(ABC):
 
     def fetch_poses_pending_interactions(self, track_table_name: str, limit: int):
         """
-        Fetch up to `limit` poses that still need interaction calculation: poses in
+        Fetch up to limit poses that still need interaction calculation: poses in
         Results whose pose_id is not yet recorded in the tracking table.
 
-        Returns one batch and closes, rather than streaming. The caller writes to
-        `track_table_name` between batches, and that table is joined here — a
-        long-lived cursor over it does not survive those writes. On duckdb it does
-        not survive them at all: db_query returns the connection, which holds a
-        single pending result, so the insert replaced the rows still being read.
-        Re-querying is also what makes the loop resumable, since each batch asks the
-        database what is left rather than trusting a cursor's position.
+        Returns one batch and closes instead of streaming
 
         Ordered by ligand so a batch holds each ligand's poses together: the caller
         prepares one meeko molsetup per ligand and reuses it across that ligand's
-        poses, which is only possible if they arrive adjacent. Without the ORDER BY
-        the row order is whatever the query planner produces, and the grouping would
-        silently degrade to one setup per pose.
+        poses
 
         Args:
             track_table_name (str): name of the transaction-tracking table created
@@ -1796,140 +2219,6 @@ class StorageManager(ABC):
         query.LIMIT(limit)
         sql, params = query.build()
         return self.db_query(sql, params).fetchall()
-
-    def fetch_columns_from_table_as_dicts(
-        self, table: str, columns: list, length: int = None, starting_rowid: int = 0
-    ) -> tuple[list[str], list[dict]]:
-        """Get requested columns from Results, a bookmark, or a status table.
-
-        Automatically JOINs Ligands when Ligands-only columns (ligname, ligand_smile,
-        rdmol) are requested, and applies the appropriate WHERE/JOIN for bookmarks and
-        status tables. Pass "status" as a column name to include pose status.
-
-        Args:
-            table (str): Results table name, bookmark name, or status table name
-            columns (list): column names to select, "status" is a special sentinel
-            length (int, optional): max rows to return. Defaults to None (all rows).
-            starting_rowid (int, optional): R.rowid lower bound. Defaults to 0.
-
-        Returns:
-            tuple[list[str], list[dict]]: column names and list of row dicts
-        """
-        # Direct physical table that is not Results/bookmark/status — naive query
-        if (
-            self._is_table(table)
-            and not self.is_bookmark(table)
-            and not self._is_statustable(table)
-            and table.lower() != "results"
-        ):
-            naive = self.QueryBuilder()
-            naive.SELECT(",".join(columns)).FROM(table)
-            if length:
-                naive.LIMIT(length)
-            if starting_rowid:
-                naive.WHERE(f"{table}.rowid >= {starting_rowid}")
-            return self.get_query_data_as_dicts(naive.build()[0])
-
-        include_status = "status" in columns
-        data_cols = [c for c in columns if c != "status"]
-        needs_ligands = any(c in LIGANDS_ONLY_COLS for c in data_cols)
-
-        def _qualify(col):
-            return f"L.{col}" if col in LIGANDS_ONLY_COLS else f"R.{col}"
-
-        query = self.QueryBuilder()
-        for col in data_cols:
-            query.SELECT(_qualify(col))
-        query.FROM(RESULTS_SCHEMA.name, "R")
-        if needs_ligands:
-            query.JOIN(LIGANDS_SCHEMA.name, "L", "ligand_id")
-
-        if include_status:
-            if self._is_statustable(table):
-                query.SELECT(f"'{table.lower()}' as status")
-            else:
-                query.SELECT_STATUS()
-        self._apply_table_filter(query, table)
-
-        if length:
-            query.LIMIT(length)
-        if starting_rowid:
-            query.WHERE(f"R.rowid >= {starting_rowid}")
-
-        return self.get_query_data_as_dicts(query.build()[0])
-
-    def fetch_viewable_data_columns_from(
-        self, table: str, length: int, starting_rowid: int = 0, reverse=False
-    ) -> dict[list[str], list]:
-        """
-        Makes a selection of columns and includes the status of the pose, paged by rowid
-        (for a SQLite bookmark by pose_id, its Filtered_poses has no rowid)
-
-        Returns:
-            dict[list[str], list]: dict of headers and data
-        """
-
-        if reverse:
-            where_operator = "<="
-        else:
-            where_operator = ">="
-        query = self.QueryBuilder()
-        query.FROM("Results", "R")
-        status_assignement = """CASE
-            WHEN EXISTS (SELECT 1 FROM Accepted s WHERE s.pose_id = R.pose_id) THEN 'accepted'
-            WHEN EXISTS (SELECT 1 FROM Rejected s WHERE s.pose_id = R.pose_id) THEN 'rejected'
-            WHEN EXISTS (SELECT 1 FROM Maybe s WHERE s.pose_id = R.pose_id) THEN 'maybe'
-            ELSE ''
-        END AS status,"""
-
-        if table.lower() == "results":
-            rowid = "R.rowid"
-
-        elif self._is_statustable(table):
-            query.JOIN(table, "T", "pose_id")
-            rowid = "T.rowid"
-            # status assignement doesn't make sense for status tables
-            status_assignement = f"""'{table.lower()}' AS status,"""
-
-        elif self._is_candidates_table(table):
-            query.JOIN(CANDIDATES_SUBQ, "T", "pose_id")
-            rowid = "R.rowid"
-            # keep CASE status_assignement — shows real accepted/maybe per row
-
-        elif self.is_bookmark(table):
-            query.JOIN("filtered_poses", "fp", "pose_id").JOIN(
-                "filters", "f", "filter_id", "filtered_poses"
-            ).WHERE("f.name = ?", table)
-            # SQLite's Filtered_poses is WITHOUT ROWID, pose_id is unique within a bookmark
-            rowid = "fp.rowid" if self.dialect == "duckdb" else "fp.pose_id"
-
-        else:
-            raise ValueError(
-                f"Table '{table}' is not a results table, status table, or bookmark."
-            )
-
-        query.JOIN("Pose_comments", "Pc", "pose_id", kind="LEFT")
-
-        ordered_columns = f"""
-        {status_assignement}
-        L.ligname, R.pose_id,  R.pose_rank,
-        R.docking_score, R.leff, COALESCE(Pc.comment, '') AS comment, R.cluster_size,
-        R.cluster_rmsd, R.num_hb, R.receptor, R.run_number,
-        R.delta, R.num_interactions, R.unbound_energy,
-        R.reference_RMSD, R.energies_inter, R.energies_vdw,
-        R.energies_electro, R.energies_flexlig, R.energies_flexlr,
-        R.energies_intra, R.energies_torsional, {rowid}"""
-
-        query.SELECT(ordered_columns)
-
-        query.JOIN("Ligands", "L", "ligand_id", "results").WHERE(
-            f"{rowid} {where_operator} ?", starting_rowid
-        ).ORDER_BY(rowid).LIMIT(length).DESC(reverse)
-
-        cursor = self.db_query(*query.build())
-        headers = [desc[0] for desc in cursor.description]
-        data = cursor.fetchall()
-        return {"headers": headers, "data": data}
 
     def fetch_lignames_and_poses_for_selection(
         self,
@@ -1981,19 +2270,20 @@ class StorageManager(ABC):
         Returns:
             pd.DataFrame: interactions presented as a dataframe
         """
-        self._require_scope(bookmark_name)
-        query = f"""
-        SELECT DISTINCT
-            II.interaction_type,
-            II.rec_chain,
-            II.rec_resname,
-            II.rec_resid,
-            II.rec_atom
-        FROM Interaction_indices AS II
-        JOIN Interactions AS I ON I.interaction_id=II.interaction_id
-        WHERE I.pose_id IN ({self._get_scope_poses_query(bookmark_name)});"""
+        query = self.QueryBuilder()
+        query.SELECT(
+            "DISTINCT II.interaction_type",
+            "II.rec_chain",
+            "II.rec_resname",
+            "II.rec_resid",
+            "II.rec_atom",
+        ).FROM("Interaction_indices", "II")
+        query.JOIN("Interactions", "I", "interaction_id", "Interaction_indices")
+        query.WHERE(
+            f"I.pose_id IN ({self._get_scope_poses_query(bookmark_name)})"
+        )
         # iterable of tuples
-        interactions = self.db_query(query).fetchall()
+        interactions = self.db_query(*query.build()).fetchall()
         interactions_df = pd.DataFrame(
             interactions,
             columns=[
@@ -2007,12 +2297,12 @@ class StorageManager(ABC):
 
         return interactions_df
 
-    def accept_pose(self, pose_ids: Union[int, list[int]]):
+    def accept_pose(self, pose_ids: int | list[int]):
         """
         Will add pose_id to accepted, and delete from maybe and rejected if needed
 
         Args:
-            pose_ids (Union[int, list[int]])
+            pose_ids (int | list[int])
         """
         if isinstance(pose_ids, int):
             pose_ids = [pose_ids]
@@ -2030,12 +2320,12 @@ class StorageManager(ABC):
             """DELETE FROM Rejected WHERE pose_id = ?;""", pose_ids, commit=True
         )
 
-    def maybe_pose(self, pose_ids: Union[int, list[int]]):
+    def maybe_pose(self, pose_ids: int | list[int]):
         """
         Will add pose_id to maybe, and delete from accepted and rejected if needed
 
         Args:
-            pose_ids (Union[int, list[int]])
+            pose_ids (int | list[int])
         """
         if isinstance(pose_ids, int):
             pose_ids = [pose_ids]
@@ -2053,12 +2343,12 @@ class StorageManager(ABC):
             """DELETE FROM Rejected WHERE pose_id = ?;""", pose_ids, commit=True
         )
 
-    def reject_pose(self, pose_ids: Union[int, list[int]]):
+    def reject_pose(self, pose_ids: int | list[int]):
         """
         Will add pose_id to rejected, and delete from accepted and maybe if needed
 
         Args:
-            pose_ids (Union[int, list[int]])
+            pose_ids int | list[int])
         """
         if isinstance(pose_ids, int):
             pose_ids = [pose_ids]
@@ -2076,12 +2366,12 @@ class StorageManager(ABC):
             """DELETE FROM Maybe WHERE pose_id = ?;""", pose_ids, commit=True
         )
 
-    def remove_status(self, pose_ids: Union[int, list[int]]):
+    def remove_status(self, pose_ids: int | list[int]):
         """
         Will remove status associated with a pose
 
         Args:
-            pose_ids (Union[int, list[int]])
+            pose_ids (int | list[int])
         """
         if isinstance(pose_ids, int):
             pose_ids = [pose_ids]
@@ -2091,23 +2381,65 @@ class StorageManager(ABC):
         )
         self.db_update("DELETE FROM Maybe WHERE pose_id = ?;", pose_ids, commit=False)
         self.db_update("DELETE FROM Rejected WHERE pose_id = ?;", pose_ids, commit=True)
-
-    def get_candidate_lignames(self) -> list[str]:
-        """
-        Ligand names with at least one pose in the screening candidate set.
+    
+    def get_column_metadata(self) -> dict[str, dict[str, str]]:
+        '''
+        Describe queryable columns, including any custom pose properties
 
         Returns:
-            list[str]: distinct ligand names
-        """
-        sql = """SELECT DISTINCT ligname FROM Ligands JOIN Results ON Ligands.ligand_id = Results.ligand_id WHERE Results.pose_id IN ({0});""".format(
-            CANDIDATES_SUBQ
-        )
-        return [row[0] for row in self.db_query(sql).fetchall()]
+            dict[str, dict[str, str]]: colum:{table,sql type, description if any}
+        '''
+        columns = {
+            name.lower(): {
+                "table": table,
+                "sql_type": column.sql_type,
+                "description": column.description or "",
+            }
+            for table, table_columns in OUTFIELD_BY_TABLE.items()
+            for name, column in table_columns.items()
+        }
+
+        if self._is_table("custom_pose_data"):
+            for name, sql_type in self.fetch_dynamic_table_column_names(
+                "custom_pose_data"
+            ).items():
+                if name.lower() != "pose_id":
+                    columns[name.lower()] = {
+                        "table": "custom_pose_data",
+                        "sql_type": sql_type,
+                        "description": "",
+                    }
+
+        # Resolve shared identifiers to their primary tables.
+        for name, table, schema in (
+            ("pose_id", "Results", RESULTS_SCHEMA),
+            ("ligand_id", "Ligands", LIGANDS_SCHEMA),
+        ):
+            column = schema.columns[name]
+            columns[name] = {
+                "table": table,
+                "sql_type": column.sql_type,
+                "description": column.description or "",
+            }
+
+        return columns
+
+    def get_queryable_columns(self) -> dict[str, str]:
+        '''
+        Return column-to-table mappings, including custom pose properties
+
+        Returns:
+            dict[str, str]: {col:name}
+        '''
+        return {
+            name: metadata["table"]
+            for name, metadata in self.get_column_metadata().items()
+        }
 
     def prepare_column_export_query(
         self,
-        columns: Union[dict[str, str], list[str]],
-        bookmark: Union[str, None] = None,
+        columns: dict[str, str] | list[str],
+        bookmark: str| None = None,
     ) -> str:
         """
         Writes a query based on what columns are requested. Resolves each column
@@ -2123,54 +2455,61 @@ class StorageManager(ABC):
         Returns:
             str: SQL query string
         """
-        # Accept either form, so callers that do not rename anything can pass a list
         headers = (
-            dict(columns) if isinstance(columns, dict) else {col: None for col in columns}
+            dict(columns)
+            if isinstance(columns, dict)
+            else {col: None for col in columns}
         )
 
-        # Build a flat map of column_name -> table from all queryable tables
-        column_to_table = {
-            col: table for table, cols in OUTFIELD_BY_TABLE.items() for col in cols
-        }
-
-        columns_by_table = {}
+        column_to_table = self.get_queryable_columns()
+        sources = {}
         for col in headers:
             table = column_to_table.get(col.lower())
             if table is None:
                 raise OptionError(f"Column '{col}' not found in any queryable table.")
-            columns_by_table.setdefault(table, []).append(col)
+            sources[col] = table
 
-        included_tables = [t.lower() for t in columns_by_table]
+        query, fields = self._prepare_column_query(sources, bookmark)
 
-        query = self.QueryBuilder()
         for col, header in headers.items():
+            field = fields[col]
             if header is None:
-                query.SELECT(col)
+                query.SELECT(field)
                 continue
-            # The header is interpolated into the SQL, so hold it to an identifier
+
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(header)):
                 raise OptionError(
                     f"'{header}' is not usable as a column name. Use letters, "
                     "digits and underscores, and do not start with a digit."
                 )
-            query.SELECT(f"{col} AS {header}")
-        query.FROM("Results")
-
-        # join to tables that are represented in the columns
-        if "ligands" in included_tables:
-            query.JOIN("Ligands", "Ligands", on="ligand_id", to="Results")
-        if "interaction_indices" in included_tables:
-            query.JOIN("Interactions", "Interactions", "pose_id", "Results")
-            query.JOIN(
-                "Interaction_indices",
-                "Interaction_indices",
-                "interaction_id",
-                "Interactions",
-            )
-
-        self._apply_table_filter(query, bookmark)
+            query.SELECT(f'{field} AS "{header}"')
 
         return query.build()[0]
+
+    def fetch_dynamic_table_column_names(
+        self, table: str, db_alias: str = None
+    ) -> dict[str, str]:
+        '''
+        Get columns from tables that may have user defined and dynamic columns
+
+        Args:
+            table (str): table
+            db_alias (str, optional): alias of an attached database, empty dict if the table is not in it. Defaults to None (current database).
+
+        Returns:
+            dict[str, str]: col_name: SQL type
+        '''
+        if db_alias is None:
+            query, params = "SELECT name, type FROM pragma_table_info(?)", [table]
+        elif self.dialect == "sqlite":
+            query, params = "SELECT name, type FROM pragma_table_info(?, ?)", [table, db_alias]
+        else:
+            query, params = (
+                "SELECT column_name, data_type FROM duckdb_columns() "
+                "WHERE database_name = ? AND lower(table_name) = lower(?)",
+                [db_alias, table],
+            )
+        return dict(self.db_query(query, params).fetchall())
 
     def clear_interaction_tables(self) -> bool:
         """
@@ -2198,7 +2537,7 @@ class StorageManager(ABC):
         else:
             return True
 
-    def ensure_gui_tables(self) -> None:
+    def ensure_gui_tables(self):
         """
         Ensures gui-specific tables exist in database
         """
@@ -2288,16 +2627,6 @@ class StorageManager(ABC):
         ...
 
     @abstractmethod
-    def create_transaction_tracking_table(self, table_name: str = "tracking_table"):
-        """
-        Creates a table to track pose ids to which are part of a multiple transaction
-        database operation, which may occur over multiple commits and database connections.
-
-        Args:
-            table_name (str, optional): Name of the table. Defaults to "tracking_table".
-        """
-        ...
-
     def update_database_version(self, new_version: str, backup=False):
         """Only SQLite databases from Ringtail 1.x/2.x can be upgraded, others are only checked to be current.
 
@@ -2308,10 +2637,7 @@ class StorageManager(ABC):
         Raises:
             VersionError: if the schema is not current, e.g. a pre-release 3.0 database
         """
-        # opening the database checks its schema version
-        with self:
-            pass
-        logger.info(f"{self.db_file} is at the current schema version, nothing to upgrade.")
+        ...
 
     @abstractmethod
     def db_query(self, query: str, params: tuple = ()) -> Any:
@@ -2350,114 +2676,16 @@ class StorageManager(ABC):
         ...
 
     @abstractmethod
-    def table_length(self, table: str, distinct_column: str = None) -> int:
-        """
-        Get length of table or bookmark
-
-        Args:
-            table (str): name of table or bookmark
-            distinct_column (str, optional): count distinct values of this Results
-                column instead of counting rows, e.g. "ligand_id" for how many
-                ligands the poses belong to. Defaults to None.
-
-        Returns:
-            int: number of poses in table/bookmark, or of distinct values
-        """
-        ...
-
-    @abstractmethod
-    def fetch_cluster_options(self, ligname: str) -> list[tuple]:
-        """Return available clustering groups for selection.
-
-        Args:
-            ligname (str): ligname for ligand to find similarity with
-
-        Returns:
-            list[tuple]: list of (cluster_id, cluster_window, name) tuples
-        """
-        ...
-
-    @abstractmethod
-    def fetch_clustered_similars(
-        self, ligname: str, cluster_id: int
-    ) -> tuple[list, str, str]:
-        """Given ligname and a chosen cluster_id, return similar ligands.
-
-        Args:
-            ligname (str): ligname for ligand to find similarity with
-            cluster_id (int): cluster to search within
-
-        Returns:
-            tuple[list, str, str]: (ligands, bookmark_name, cluster_name)
-        """
-        ...
-
-    @abstractmethod
-    def fetch_summary_data(
-        self, columns=["docking_score", "leff"], percentiles=[1, 10]
-    ) -> dict:
-        """Collect summary data for database:
-            Num Ligands
-            Num stored poses
-            Num unique interactions
-
-            min, max, percentiles for columns in columns
-
-        Args:
-            columns (list (str)): columns to be displayed and used in summary
-            percentiles (list(int)): percentiles to consider
-
-        Returns:
-            dict: of data summary
-        """
-        ...
-
-    @abstractmethod
-    def pose_row_in_table(self, table: str, pose_id: int) -> Union[None, int]:
-        """
-        Find the row id of a pose in a given table
-
-        Args:
-            table (str)
-            pose_id (int)
-
-        Returns:
-            Union[None, int]: rowid if any
-        """
-        ...
-
-    @abstractmethod
-    def tables_in_db(self) -> list:
+    def tables_in_db(self, temp: bool = False) -> list:
         """
         Returns a list of all table names in the database
+
+        Args:
+            temp (bool): whether it's a temporary table. Defaults to False
 
         Returns:
             list: list of table names
         """
-        ...
-
-    @abstractmethod
-    def get_starting_rowid(self, table: str) -> int:
-        """
-        Starting row id for a table, will be 1 for regular tables, and 1 or non-1 for bookmarks
-        (whose rows are inside Filtered_poses)
-
-        Args:
-            table (str): table or bookmark name
-
-        Returns:
-            int: first row id belonging to that selection
-        """
-        ...
-
-    @abstractmethod
-    def set_pose_comment(self, pose_id: int, comment: str) -> None:
-        """Write (or clear) a user comment for a pose."""
-        ...
-
-    @abstractmethod
-    def get_pose_comment(self, pose_id: int) -> "str | None":
-        """Return the comment for a pose, or None if none exists."""
         ...
 
     @abstractmethod
@@ -2477,13 +2705,669 @@ class StorageManager(ABC):
         """Convert pose_coordinates stored as JSON text to the backend's native format, a no-op if already converted."""
         ...
 
+    @abstractmethod
+    def check_attached(self) -> list[tuple]:
+        """
+        Checks what, if any, databases are attached
+
+        Returns:
+            list: attached databases
+        """
+        ...
+
     # endregion
 
     # region private api
 
-    def _create_tables(self, commit=True) -> None:
+    def _cluster_exists(
+        self, cluster_name: str, cluster_window: str
+    ) -> tuple[int] | None:
+        """
+        Gets the id of an existing clustering session with the given name and window.
+
+        Args:
+            cluster_name (str): standardized cluster name
+            cluster_window (str): selection that was clustered
+
+        Returns:
+            tuple[int] | None: row containing cluster_id, or None if not found
+        """
+        query = self.QueryBuilder()
+        query.SELECT("cluster_id").FROM("Clusters")
+        query.WHERE("name = ?", cluster_name)
+        query.WHERE("cluster_window = ?", cluster_window)
+        return self.db_query(*query.build()).fetchone()
+
+    def _insert_new_cluster_info(
+        self, name: str, description: str, cluster_window: str, length: int
+    ) -> int:
+        """
+        Inserts the basic info about a clustering exercise, but not the clustered data itself
+
+        Args:
+            name (str): name of cluster (standardized)
+            description (str): placeholder for if/when more info is needed about clusters
+            cluster_window (str): what was clustered over, bookmark or all results
+            length (int): number of clusters
+
+        Returns:
+            int: cluster id of the new inserted cluster
+        """
+        query = self.QueryBuilder()
+        query.INSERT_INTO(
+            "Clusters",
+            "name",
+            "description",
+            "cluster_window",
+            "num_clusters",
+        ).RETURNING("cluster_id")
+        return self.db_query(
+            query.build()[0],
+            (name, description, cluster_window, length),
+        ).fetchone()[0]
+
+    def _insert_clusters(self, cluster_groups: list, pose_rows: list):
+        """
+        Inserts all cluster data, including each grouping and its representative
+        pose, and all poses involved and which clusters they belong to
+
+        Args:
+            cluster_groups (list): each cluster from the clustering exercise
+            pose_rows (list): pose and cluster id and group id
+        """
+        query = self.QueryBuilder()
+        query.INSERT_INTO(
+            "Cluster_groups", "cluster_id", "cluster_group", "representative"
+        )
+        self.db_update(query.build()[0], cluster_groups, commit=False)
+
+        query = self.QueryBuilder()
+        query.INSERT_INTO(
+            "Pose_clusters", "cluster_id", "cluster_group", "pose_id"
+        )
+        self.db_update(query.build()[0], pose_rows, commit=False)
+
+    def _delete_cluster(self, cluster_id: int):
+        """
+        Deletes all data associated with a clustering session.
+
+        Args:
+            cluster_id (int): clustering session to delete
+        """
+        for table in ("Pose_clusters", "Cluster_groups", "Clusters"):
+            query = self.QueryBuilder()
+            query.DELETE_FROM(table).WHERE("cluster_id = ?", cluster_id)
+            self.db_query(*query.build())
+
+    def _insert_completed_poses(
+        self, pose_ids: list[tuple], tracking_table: str
+    ):
+        """
+        Inserts processed poses and interaction cutoffs into the tracking table.
+
+        Args:
+            pose_ids (list[tuple]): rows of (pose_id, hb_cutoff, vdw_cutoff)
+            tracking_table (str): table tracking poses with calculated interactions
+        """
+        query = self.QueryBuilder()
+        query.INSERT_INTO(
+            self._safe_quoting(tracking_table),
+            "pose_id",
+            "hb_cutoff",
+            "vdw_cutoff",
+        )
+        self.db_update(query.build()[0], pose_ids, commit=False)
+
+    def _insert_receptors(self, receptor_array: list):
+        """Takes array of receptor rows, inserts into Receptors table
+
+        Args:
+            receptor_array (list): List of lists
+                containing formatted receptor rows
+        """
+        query = self.QueryBuilder()
+        query.INSERT_INTO(
+            "Receptors",
+            "recname",
+            "box_dim",
+            "box_center",
+            "grid_spacing",
+            "flexible_residues",
+            "flexres_atomnames",
+        )
+        self.db_query(query.build()[0], receptor_array, commit=True)
+
+    def _insert_db_properties(self, docking_mode: str, number_of_poses: str):
+        """Insert db properties into database properties table
+
+        Args:
+            docking_mode (str): docking mode for the current dataset being written
+            number_of_poses (str): number of poses written to database in current session, either "all" or specified max_poses
+        """
+        query = self.QueryBuilder()
+        query.INSERT_INTO(
+            "db_properties", "docking_mode", "number_of_poses"
+        )
+        self.db_query(
+            query.build()[0],
+            [docking_mode, number_of_poses],
+            commit=True,
+        )
+
+    def _merging_receptors_compatible(self) -> bool:
+        """
+        Checks if the receptor names in the two databases match.
+
+        Returns:
+            bool: True if the receptor names match, or if either database has no receptor
+        """
+        query = self.QueryBuilder()
+        query.SELECT("R.recname = M.recname").FROM("Receptors", "R")
+        query.JOIN("merging.Receptors", "M", "receptor_id", "Receptors")
+        row = self.db_query(*query.build()).fetchone()
+        return row is None or bool(row[0])
+
+    def _get_merge_id(self, mergingdb_path: str) -> int:
+        """
+        Creates a merge record for the given database and gets its id.
+
+        Args:
+            mergingdb_path (str): path to merging database
+
+        Returns:
+            int: id of the new merge record
+        """
+        query = self.QueryBuilder()
+        query.INSERT_INTO("merged_tables", "dbfile").RETURNING("merge_id")
+        return self.db_query(query.build()[0], [mergingdb_path]).fetchone()[0]
+
+    def _delete_old_duplicate_results(self):
+        """Checks if a pose is uniquely represented in the Results table,
+        and deletes it from Results if duplicated.
+        Based on the following columns:
+        ligname,
+        receptor,
+        pose_coordinates,
+        flexible_res_coordinates
+        """
+        query = self.QueryBuilder()
+        query.SELECT("DISTINCT R.pose_id").FROM("Results", "R")
+        query.JOIN(
+            "Results_temp", "RT",
+            condition="""
+                (RT.receptor = R.receptor
+                 OR (RT.receptor IS NULL AND R.receptor IS NULL))
+                AND RT.pose_coordinates = R.pose_coordinates
+                AND (RT.flexible_res_coordinates = R.flexible_res_coordinates
+                     OR (RT.flexible_res_coordinates IS NULL
+                         AND R.flexible_res_coordinates IS NULL))
+            """,
+        )
+        query.JOIN(
+            "Ligands", "L",
+            condition="RT.ligname = L.ligname AND R.ligand_id = L.ligand_id",
+        )
+        delete_pose_ids_list = {
+            row[0] for row in self.db_query(*query.build()).fetchall()
+        }
+        placeholders = ",".join("?" for _ in delete_pose_ids_list)
+        if delete_pose_ids_list:
+            self._delete_pose_screening_data(delete_pose_ids_list)
+
+            tables = ["Interactions", "Results"]
+            if self._is_table("custom_pose_data"):
+                tables.append("custom_pose_data")
+
+            for table in tables:
+                query = self.QueryBuilder()
+                query.DELETE_FROM(table).WHERE(
+                    f"pose_id IN ({placeholders})", *delete_pose_ids_list
+                )
+                self.db_query(*query.build())
+
+    def _delete_new_duplicate_results(self):
+        """Checks if a pose is uniquely represented in the Results table,
+        and deletes it from the staged incoming data if duplicated.
+        Based on the following columns:
+        ligname,
+        receptor,
+        pose_coordinates,
+        flexible_res_coordinates
+        """
+        tables = ["Interactions_temp"]
+        if self._is_table("Custom_temp", temp=True):
+            tables.append("Custom_temp")
+
+        for table in tables:
+            matching = self.QueryBuilder()
+            matching.SELECT("1").FROM("Results_temp", "RT")
+            matching.JOIN(
+                "Results", "R",
+                condition="""
+                    (RT.receptor = R.receptor
+                     OR (RT.receptor IS NULL AND R.receptor IS NULL))
+                    AND RT.pose_coordinates = R.pose_coordinates
+                    AND (RT.flexible_res_coordinates = R.flexible_res_coordinates
+                         OR (RT.flexible_res_coordinates IS NULL
+                             AND R.flexible_res_coordinates IS NULL))
+                """,
+            )
+            matching.JOIN(
+                "Ligands", "L",
+                condition="RT.ligname = L.ligname AND R.ligand_id = L.ligand_id",
+            )
+            matching.WHERE(f"RT.ligname = {table}.ligname")
+            matching.WHERE(f"RT.pose_rank = {table}.pose_rank")
+            matching.WHERE(f"RT.run_number = {table}.run_number")
+            matching_sql, params = matching.build()
+
+            query = self.QueryBuilder()
+            query.DELETE_FROM(table).WHERE(f"EXISTS ({matching_sql})", *params)
+            self.db_query(*query.build())
+
+        matching = self.QueryBuilder()
+        matching.SELECT("1").FROM("Results", "R")
+        matching.JOIN(
+            "Ligands", "L",
+            condition="RT.ligname = L.ligname",
+        )
+        matching.WHERE("""
+            (RT.receptor = R.receptor
+             OR (RT.receptor IS NULL AND R.receptor IS NULL))
+            AND RT.pose_coordinates = R.pose_coordinates
+            AND (RT.flexible_res_coordinates = R.flexible_res_coordinates
+                 OR (RT.flexible_res_coordinates IS NULL
+                     AND R.flexible_res_coordinates IS NULL))
+            AND L.ligand_id = R.ligand_id
+        """)
+        matching_sql, params = matching.build()
+
+        query = self.QueryBuilder()
+        query.DELETE_FROM("Results_temp AS RT").WHERE(
+            f"EXISTS ({matching_sql})", *params
+        )
+        self.db_query(*query.build())
+
+    def _crossref_bookmark_builder(self, ligand_list: list[str]) -> str:
+        """
+        creates formatted sql selecting all poses of the given ligands, for the crossreferencing bookmark
+
+        Args:
+            ligand_list (list[str]): list of ligand names to be considered
+
+        Returns:
+            str: formatted sql
+        """
+        query = self.QueryBuilder()
+        query.SELECT("R.pose_id").FROM("Results", "R")
+        if self.dialect == "sqlite":
+            query.SELECT("R.ligand_id")
+
+        query.JOIN("Ligands", "L", "ligand_id", "Results")
+
+        if ligand_list:
+            ligand_names = ", ".join(
+                "'" + name.replace("'", "''") + "'"
+                for name in ligand_list
+            )
+            query.WHERE(f"L.ligname IN ({ligand_names})")
+        else:
+            query.WHERE("1 = 0")
+
+        return query.build()[0]
+
+    def _merge_db_properties_table(self, merge_id: int):
+        """
+        Merges database properties table, but importantly will not check for property compatibility
+
+        Args:
+            merge_id (int): merge session id
+
+        Raises:
+            MergeError
+        """
+        try:
+            convert_dbprop_sql = """INSERT INTO PK_conversions (
+                merge_id,
+                table_name,
+                original_pk,
+                merged_pk) SELECT 
+                ?,
+                'db_properties', 
+                DB_write_session,
+                DB_write_session + (SELECT MAX(DB_write_session) FROM db_properties) 
+                FROM merging.db_properties;"""
+            self.db_query(
+                convert_dbprop_sql,
+                [merge_id],
+            )
+            insert_dbprops_sql = """INSERT INTO db_properties (
+                DB_write_session,
+                docking_mode,
+                number_of_poses)
+                SELECT 
+                    (SELECT merged_pk FROM PK_conversions WHERE original_pk = DB_write_session and merge_id = ? and table_name = 'db_properties'),
+                    docking_mode,
+                    number_of_poses
+                FROM merging.db_properties;"""
+            self.db_query(insert_dbprops_sql, [merge_id])
+
+        except Exception as e:
+            raise MergeError(
+                f"Error encountered while merging db_properties table: {str(e)}"
+            ) from e
+
+    def _merge_ligands_and_results_tables(self, merge_id: int):
+        """
+        Merges first the Ligands table, then the Results table, maintaining ligand_id and pose_id as primary keys,
+        where their relationship to the original PK is kept track of in the mering datble. Duplicate ligands will maintain
+        the ligand_id from the main database.
+
+        Args:
+            merge_id (int): merge session id
+
+        Raises:
+            StorageError: if merging fails in SQLite
+            MergeError: if merging fails in DuckDB
+        """
+        # convert ligand_ids and log
+        convert_ligand_ids_sql = """INSERT INTO PK_conversions (
+        merge_id,
+        table_name,
+        original_pk,
+        merged_pk) SELECT
+        ?,
+        'Ligands',
+        ligand_id,
+            CASE
+                WHEN EXISTS (
+                    SELECT 1
+                    FROM Ligands
+                    WHERE
+                        merging.Ligands.ligname = Ligands.ligname
+                    ) 
+                THEN (
+                    SELECT main.Ligands.ligand_id
+                    FROM main.Ligands
+                    WHERE
+                        merging.Ligands.ligname = Ligands.ligname
+                    )
+                ELSE merging.Ligands.ligand_id + (SELECT MAX(ligand_id) FROM Ligands)
+            END AS new_ligand_id
+        FROM merging.Ligands;"""
+
+        # then inserting only those that aren't already in the table
+        insert_new_ligands = """INSERT INTO Ligands (
+        ligand_id,
+        ligname,
+        ligand_smile,
+        rdmol)
+        SELECT 
+            (SELECT merged_pk FROM PK_conversions WHERE original_pk = ligand_id and merge_id = ? AND table_name = 'Ligands') new_id,
+            ligname,
+            ligand_smile,
+            rdmol
+        FROM merging.Ligands WHERE new_id > (SELECT MAX(ligand_id) FROM Ligands);
+        """
+
+        # convert pose_id
+        convert_poseid_sql = """INSERT INTO PK_conversions (
+        merge_id,
+        table_name,
+        original_pk,
+        merged_pk) SELECT 
+        ?,
+        'Results', 
+        pose_id,
+        pose_id + (SELECT MAX(pose_id) FROM Results) 
+        FROM merging.Results;"""
+
+        # insert results with updated pose_ids
+        insert_Results = """INSERT INTO Results (
+            pose_id,
+            ligand_id,
+            receptor,
+            pose_rank,
+            run_number,
+            docking_score,
+            leff,
+            delta,
+            cluster_rmsd,
+            cluster_size,
+            reference_rmsd,
+            energies_inter,
+            energies_vdw,
+            energies_electro,
+            energies_flexlig,
+            energies_flexlr,
+            energies_intra,
+            energies_torsional,
+            unbound_energy,
+            num_interactions,
+            num_hb,
+            pose_coordinates,
+            flexible_res_coordinates) 
+        SELECT 
+            pose.merged_pk as pose_id,
+            ligand.merged_pk as ligand_id,
+            mr.receptor,
+            mr.pose_rank,
+            mr.run_number,
+            mr.docking_score,
+            mr.leff,
+            mr.delta,
+            mr.cluster_rmsd,
+            mr.cluster_size,
+            mr.reference_rmsd,
+            mr.energies_inter,
+            mr.energies_vdw,
+            mr.energies_electro,
+            mr.energies_flexlig,
+            mr.energies_flexlr,
+            mr.energies_intra,
+            mr.energies_torsional,
+            mr.unbound_energy,
+            mr.num_interactions,
+            mr.num_hb,
+            mr.pose_coordinates,
+            mr.flexible_res_coordinates
+        FROM merging.Results mr
+        LEFT JOIN (
+            SELECT original_pk, merged_pk 
+            FROM PK_conversions 
+            WHERE table_name = 'Results' 
+            AND merge_id = ?
+            ) pose 
+        ON pose.original_pk = mr.pose_id
+        LEFT JOIN (
+            SELECT original_pk, merged_pk 
+            FROM PK_conversions 
+            WHERE table_name = 'Ligands' 
+            AND merge_id = ?
+            ) ligand
+        ON (mr.ligand_id = ligand.original_pk);"""
+
+        try:
+            cur = self.conn.cursor()
+            # insert and get new ligand ids
+            cur.execute(
+                convert_ligand_ids_sql,
+                (merge_id,),
+            )
+            cur.execute(insert_new_ligands, (merge_id,))
+            # get new pose_ids
+            cur.execute(
+                convert_poseid_sql,
+                (merge_id,),
+            )
+            # insert results with new pose_ids and ligand_ids
+            cur.execute(
+                insert_Results,
+                (
+                    merge_id,
+                    merge_id,
+                ),
+            )
+
+        except Exception as e:
+            error_type = StorageError if self.dialect == "sqlite" else MergeError
+            raise error_type(
+                f"Error encountered while merging Ligands and Results tables: \n{str(e)}"
+            ) from e
+
+    def _merge_custom_pose_data(self, merge_id: int) -> bool:
+        """
+        Will merge custom pose data from the merging database, adding any custom columns this database lacks,
+        and giving each row the pose_id its pose got in the Results merge
+
+        Args:
+            merge_id (int): merge session id
+
+        Returns:
+            bool: True if the merging database had custom pose data
+        """
+        merging_columns = self.fetch_dynamic_table_column_names(
+            "custom_pose_data", "merging"
+        )
+        data_columns = [name for name in merging_columns if name.lower() != "pose_id"]
+        if not data_columns:
+            return False
+
+        self._create_custom_pose_table()
+        existing = {
+            name.lower()
+            for name in self.fetch_dynamic_table_column_names("custom_pose_data")
+        }
+        missing = {
+            name: merging_columns[name]
+            for name in data_columns
+            if name.lower() not in existing
+        }
+        if missing:
+            self._update_custom_columns("custom_pose_data", missing)
+
+        quoted = [self._safe_quoting(name) for name in data_columns]
+        self.db_query(
+            f"""INSERT INTO custom_pose_data (pose_id, {", ".join(quoted)})
+            SELECT pose.merged_pk, {", ".join(f"mc.{col}" for col in quoted)}
+            FROM merging.custom_pose_data mc
+            JOIN PK_conversions pose
+            ON pose.original_pk = mc.pose_id
+            AND pose.table_name = 'Results'
+            AND pose.merge_id = ?""",
+            (merge_id,),
+        )
+        return True
+
+    def _merge_interaction_tables(self, merge_id: int):
+        """
+        Merges the interaction tables. Interaction definitions are unique and independent of the Results table, so we only
+        insert those that are new with updated PK, and assign existing interaction_ids to those already described in primary db
+
+        Args:
+            merge_id (int): merge session id
+
+        Raises:
+            MergeError
+        """
+        convert_ii_sql = """INSERT INTO PK_conversions (
+        merge_id,
+        table_name,
+        original_pk,
+        merged_pk) SELECT 
+        ?,
+        'Interaction_indices', 
+        interaction_id,
+            CASE 
+                WHEN EXISTS (
+                    SELECT 1
+                    FROM Interaction_indices
+                    WHERE 
+                        merging.Interaction_indices.interaction_type = Interaction_indices.interaction_type
+                        AND merging.Interaction_indices.rec_chain = Interaction_indices.rec_chain
+                        AND merging.Interaction_indices.rec_resname = Interaction_indices.rec_resname
+                        AND merging.Interaction_indices.rec_resid = Interaction_indices.rec_resid
+                        AND merging.Interaction_indices.rec_atom = Interaction_indices.rec_atom
+                        AND merging.Interaction_indices.rec_atomid = Interaction_indices.rec_atomid
+                    ) 
+                THEN (
+                    SELECT main.Interaction_indices.interaction_id
+                    FROM main.Interaction_indices
+                    WHERE 
+                        merging.Interaction_indices.interaction_type = Interaction_indices.interaction_type
+                        AND merging.Interaction_indices.rec_chain = Interaction_indices.rec_chain
+                        AND merging.Interaction_indices.rec_resname = Interaction_indices.rec_resname
+                        AND merging.Interaction_indices.rec_resid = Interaction_indices.rec_resid
+                        AND merging.Interaction_indices.rec_atom = Interaction_indices.rec_atom
+                        AND merging.Interaction_indices.rec_atomid = Interaction_indices.rec_atomid
+                    )
+                ELSE merging.Interaction_indices.interaction_id + (SELECT COALESCE(MAX(interaction_id), 0) FROM Interaction_indices)
+            END AS new_interaction_id
+        FROM merging.Interaction_indices;"""
+
+        # then inserting only those that aren't already in the table
+        insert_interaction_indices = """INSERT INTO Interaction_indices (
+        interaction_id,
+        interaction_type,
+        rec_chain,
+        rec_resname,
+        rec_resid,
+        rec_atom,
+        rec_atomid)
+        SELECT 
+            (SELECT merged_pk FROM PK_conversions WHERE original_pk = interaction_id and merge_id = ? AND table_name = 'Interaction_indices') new_id,
+            interaction_type,
+            rec_chain,
+            rec_resname,
+            rec_resid,
+            rec_atom,
+            rec_atomid
+        FROM merging.Interaction_indices WHERE new_id > (SELECT COALESCE(MAX(interaction_id), 0) FROM Interaction_indices);
+        """
+
+        # Adding new data to Interactions table with (updated) pose_id and interaction_id
+        insert_interactions = """
+        INSERT INTO Interactions (
+        pose_id,
+        interaction_id
+        )    SELECT P.merged_pk as pose_id, II.merged_pk as interaction_id
+                FROM merging.Interactions I
+                LEFT JOIN (SELECT original_pk, merged_pk
+                FROM PK_conversions
+                WHERE table_name = 'Results' 
+                AND merge_id = ?) P ON (I.pose_id = P.original_pk)
+            LEFT JOIN (SELECT original_pk, merged_pk
+                FROM PK_conversions
+                WHERE table_name = 'Interaction_indices' 
+                AND merge_id = ?) II ON (I.interaction_id = II.original_pk);"""
+
+        try:
+            cur = self.conn.cursor()
+            cur.execute(
+                convert_ii_sql,
+                (merge_id,),
+            )
+            cur.execute(insert_interaction_indices, (merge_id,))
+
+            cur.execute(
+                insert_interactions,
+                (
+                    merge_id,
+                    merge_id,
+                ),
+            )
+
+        except Exception as e:
+            raise MergeError(
+                f"Error during update and insertion of interactions: {e}"
+            ) from e
+        
+    def _create_tables(self, commit:bool=True):
         """
         Creates all tables needed for a Ringtail database
+
+        Args:
+            commit (bool): defaults to True
         """
         self._create_ligands_table()
         self._create_results_table()
@@ -2541,6 +3425,13 @@ class StorageManager(ABC):
         ):
             self.db_query(sql)
 
+    def _create_custom_pose_table(self):
+        """Creates a table of each pose-interaction combination."""
+        for sql in build_create_table(
+            CUSTOM_POSE_DATA_SCHEMA.name, CUSTOM_POSE_DATA_SCHEMA, self.dialect
+        ):
+            self.db_query(sql)
+
     def _create_db_properties_table(self):
         """Create table of database properties used during write session to the database."""
         for sql in build_create_table(
@@ -2587,8 +3478,20 @@ class StorageManager(ABC):
                 self.db_query(sql)
         self.conn.commit()
 
+    def _create_screening_tables(self):
+        """
+        Create the filtering, status and GUI tables a screening session needs.
+        """
+        self._create_filtering_tables()
+        self._create_status_tables()
+        self.ensure_gui_tables()
+
     def _insert_docking_data(
-        self, results: list[list], interactions: list[list], duplicate_handling: str
+        self,
+        results: list[list],
+        interactions: list[list],
+        custom_data: list[dict] | None,
+        duplicate_handling: str,
     ):
         """Takes list of database rows to insert, adds data to results table.
         First stages data in temporary tables, then handles duplicates (if requested),
@@ -2598,12 +3501,29 @@ class StorageManager(ABC):
         Args:
             results (list): list of arrays containing formatted result rows
             interactions (list): list of interactions
+            custom_data (list | None): custom data supplied as properties in the RDKit Mol
             options (dict): includes options on how to handle duplicates if there are any
 
         """
+        custom_cols = {}
+        if custom_data:
+            custom_cols = {
+                key: float if isinstance(value, (int, float)) else type(value)
+                for entry in custom_data
+                for key, value in entry.items()
+            }
+            # ensure the identifying columns use integers
 
-        self._create_temporary_results_tables()
-        self._insert_results_in_temp_tables(results, interactions)
+            custom_cols.update(
+                {
+                    "ligname": str,
+                    "run_number": int,
+                    "pose_rank": int,
+                }
+            )
+
+        self._create_temporary_results_tables(custom_columns=custom_cols)
+        self._insert_results_in_temp_tables(results, interactions, custom_data)
         # handle duplicates if requested
         if duplicate_handling and duplicate_handling.lower() == "replace":
             # first delete duplicate results and interactions
@@ -2675,7 +3595,47 @@ class StorageManager(ABC):
 
         return cluster_bookmark
 
-    def _is_table(self, table: str) -> bool:
+    def _check_for_custom_data(self) -> bool:
+        """
+        Checks if there is custom data in the current active insert session
+        """
+        if self._is_table(
+            "Custom_temp", temp=True
+        ):  # does temp tables show up in table list?
+            # ensure custom table exists
+            self._create_custom_pose_table()
+            self._ensure_custom_columns()
+            return True
+        return False
+
+    def _ensure_custom_columns(self):
+        """
+        Adds columns if necessary to permanent custom table from temporary custom table
+        """
+        identifiers = {"ligname", "run_number", "pose_rank"}
+
+        permanent_columns = self.fetch_dynamic_table_column_names("custom_pose_data")
+        existing = {name.lower() for name in permanent_columns}
+
+        tmeporary_columns = self.fetch_dynamic_table_column_names("Custom_temp")
+
+        missing_columns = {
+            name: sql_type
+            for name, sql_type in tmeporary_columns.items()
+            if name.lower() not in existing | identifiers
+        }
+        if missing_columns:
+            self._update_custom_columns("custom_pose_data", missing_columns)
+
+    def _update_custom_columns(self, table: str, columns: dict[str, str]):
+        for col, sql_type in columns.items():
+            quoted_col = self._safe_quoting(col)
+            self.db_query(f"""
+                ALTER TABLE {table} 
+                ADD COLUMN {quoted_col} {sql_type};
+                """)
+
+    def _is_table(self, table: str, temp: bool = False) -> bool:
         """
         Returns True if table name is actually a bookmark
 
@@ -2685,7 +3645,7 @@ class StorageManager(ABC):
         Returns:
             bool: if table name is a bookmark
         """
-        if table.lower() in self.tables_in_db():
+        if table.lower() in self.tables_in_db(temp):
             return True
         else:
             return False
@@ -2725,34 +3685,20 @@ class StorageManager(ABC):
         query.DROP_IF_EXISTS(name)
         return self.db_query(query.build()[0])
 
-    def _get_numeric_columns(self, table: str) -> list:
-        """
-        Get all numeric (float, int) columns from a table
-
-        Args:
-            table (str)
+    def _get_numeric_columns(self) -> dict[str, str]:
+        '''
+        Return numeric Results and custom columns, excluding identifiers
 
         Returns:
-            list: column names that are numeric
-        """
-        return [
-            name
-            for name, col in TABLE_SCHEMAS[table.lower()].columns.items()
-            if col.sql_type in NUMERIC_TYPES
-        ]
-
-    def _fetch_table_column_names(self, table: str) -> list:
-        """
-        Get all column names in a table
-
-        Args:
-            table (str)
-
-        Returns:
-            list: column names in table schema
-        """
-        return list(TABLE_SCHEMAS[table.lower()].columns)
-
+            dict[str, str]: {col:table}
+        '''
+        return {
+            name: metadata["table"]
+            for name, metadata in self.get_column_metadata().items()
+            if metadata["table"] in {"Results", "custom_pose_data"}
+            and metadata["sql_type"] in NUMERIC_SQL_TYPES
+            and name not in {"pose_id", "ligand_id"}
+        }
     def _apply_table_filter(self, query: QueryBuilder, table: str) -> QueryBuilder:
         """Restricts a query on Results to the poses of a bookmark, status table or candidates.
 
@@ -2766,12 +3712,80 @@ class StorageManager(ABC):
         Returns:
             QueryBuilder: the same query, modified
         """
-        self._require_scope(table)
         if table is None or table.lower() == "results":
             return query
         return query.WHERE(
             f"{query.aliased('Results')}.pose_id IN ({self._get_scope_poses_query(table)})"
         )
+
+    def _prepare_column_query(
+        self, sources: dict[str, str], table: str | None = None
+    ) -> tuple[QueryBuilder, dict[str, str]]:
+        """
+        Makes a Results query, joining tables as needed for the requested columns
+        and restricting poses to given selection
+
+        Args:
+            sources (dict[str, str]): {column: source table}
+            table (str | None): bookmark, status table, Candidates, or
+                None/"Results" for all results
+
+        Returns:
+            tuple[QueryBuilder, dict[str, str]]: query without SELECT, and
+                {column: quoted source.column}
+        """
+        query = self.QueryBuilder().FROM("Results")
+        included_tables = {source.lower() for source in sources.values()}
+
+        if "ligands" in included_tables:
+            query.JOIN("Ligands", "Ligands", "ligand_id", "Results")
+
+        if "interaction_indices" in included_tables:
+            query.JOIN("Interactions", "Interactions", "pose_id", "Results")
+            query.JOIN(
+                "Interaction_indices",
+                "Interaction_indices",
+                "interaction_id",
+                "Interactions",
+            )
+
+        if "custom_pose_data" in included_tables:
+            query.JOIN(
+                "custom_pose_data", "custom_pose_data", "pose_id", "Results",
+                kind="LEFT",
+            )
+
+        self._apply_table_filter(query, table)
+        fields = {
+            col: f"{source}.{self._safe_quoting(col)}"
+            for col, source in sources.items()
+        }
+        return query, fields
+
+    def _numeric_column_query(
+        self, columns: list[str], table: str
+    ) -> tuple[QueryBuilder, dict[str, str]]:
+        """
+        Will make a query in Results for numeric Results or custom columns, including custom data if any
+
+        Args:
+            columns (list[str]): column names
+            table (str): bookmark, status table, candidates, or None/"Results" for all results
+
+        Raises:
+            OptionError: if table is not a valid selection
+
+        Returns:
+            tuple[QueryBuilder, dict[str, str]]: sql query without SELECT: quoted source.column field
+        """
+        numeric_columns = self._get_numeric_columns()
+        sources = {
+            col: numeric_columns[col.lower()]
+            for col in columns
+            if col.lower() in numeric_columns
+        }
+
+        return self._prepare_column_query(sources, table)
 
     def _is_statustable(self, table: str) -> bool:
         """
@@ -2800,26 +3814,7 @@ class StorageManager(ABC):
         """
         return table.lower() == CANDIDATES_NAME
 
-    def _format_orderby(self, column_name: str) -> Union[str, None]:
-        """
-        Ensures chosen order by column is a valid choice
-
-        Args:
-            column_name (str): column to order by
-
-        Returns:
-            str: column to order by with appropriate alias
-        """
-        columns, aliased_columns = self._get_possible_output_columns()
-        if column_name.lower() in columns:
-            index = columns.index(column_name.lower())
-            order_by = aliased_columns[index].format(
-                Ligands_alias="L", Results_alias="R"
-            )
-            return order_by
-        else:
-            return None
-
+    #TODO future: allow custom column filtering
     def _generate_filtering_query(
         self,
         filters: Filters,
@@ -2845,9 +3840,6 @@ class StorageManager(ABC):
         """
         filtering_window = "Results"
 
-        # An explicit "Results" means the whole table, which is what no input_bookmark
-        # already means. Normalizing here also keeps percentiles usable in that case,
-        # since the guard below only applies to a genuine subset.
         if input_bookmark is not None and input_bookmark.lower() == "results":
             input_bookmark = None
 
@@ -2863,7 +3855,6 @@ class StorageManager(ABC):
                 raise OptionError(
                     "Cannot use 'score_percentile' or 'le_percentile' with 'input_bookmark'."
                 )
-            self._require_scope(input_bookmark)
             filtering_window = f"(SELECT * FROM Results WHERE pose_id IN ({self._get_scope_poses_query(input_bookmark)}))"
 
         if filters.is_flat():
@@ -2892,9 +3883,7 @@ class StorageManager(ABC):
             f"WHERE {' AND '.join(where_conditions)}" if where_conditions else ""
         )
         select_cols = (
-            "R.pose_id, R.ligand_id"
-            if self._filtered_poses_has_ligand_id
-            else "R.pose_id"
+            "R.pose_id, R.ligand_id" if self.dialect == "sqlite" else "R.pose_id"
         )
         return f"SELECT {select_cols} FROM {filtering_window} R {where_sql}"
 
@@ -2991,8 +3980,8 @@ class StorageManager(ABC):
         as SQL, so they're evaluated with one scan over ``filtering_window``, pre-narrowed by
         ``predicate`` so only poses that already passed the SQL part are streamed.
 
-        The returned predicate *subsumes* ``predicate`` — the pose_id set was computed with it
-        applied — so callers must use it in place of their SQL predicate, not in addition to it.
+        The returned predicate *subsumes* ``predicate`` - the pose_id set was computed with it
+        applied - so callers must use it in place of their SQL predicate, not in addition to it.
         Because the conjunction is baked into the id set, the result also composes correctly
         under OR in a nested filter expression.
 
@@ -3029,12 +4018,12 @@ class StorageManager(ABC):
 
         A node is either a Filters (a boolean node) or a Filter (a leaf). Boolean nodes
         wrap their children in parentheses, leaves render via ``_render_filter_group``.
-        Arbitrary nesting depth is supported — the same recursion renders
+        Arbitrary nesting depth is supported - the same recursion renders
         ``(a AND (b OR (c AND d)))``.
 
         RDKit leaves (SMARTS/substructure, molweight, max heavy atoms) can't be SQL, so
         each is evaluated up front to the set of pose_ids that pass it (one in-memory
-        scan over ``filtering_window``) and rendered as ``pose_id IN (...)`` — which then
+        scan over ``filtering_window``) and rendered as ``pose_id IN (...)`` - which then
         composes into AND/OR like any other predicate. This is why an RDKit criterion is
         cheap as SQL to combine but costs one scan per leaf.
 
@@ -3090,9 +4079,7 @@ class StorageManager(ABC):
                 return rendered[0]
             return "(" + f" {op} ".join(rendered) + ")"
 
-        # leaf: rendered by the same per-group core the flat path uses.
-        # strict=False: an interaction missing from the database makes only this leaf false,
-        # rather than aborting the whole boolean tree
+        # leaf: rendered by the same per-group core the flat path uses
         predicate, rdkit_lig_filters = self._render_filter_group(node, strict=False)
         if rdkit_lig_filters:
             # evaluate this leaf's RDKit criterion to a pose_id set (one scan), pre-narrowed
@@ -3325,7 +4312,7 @@ class StorageManager(ABC):
                 filtered_ligands[ligandict["ligand_id"]] = [ligandict["pose_id"]]
 
         return filtered_ligands
-
+    
     def _get_best_pose_per_ligand_condition(
         self, bookmark_name: str, results_alias: str = "R"
     ) -> str:
@@ -3347,19 +4334,6 @@ class StorageManager(ABC):
             )
         """
 
-    def _require_scope(self, scope_name: str) -> None:
-        """Raises OptionError unless scope_name is Results, candidates, a status table or a bookmark."""
-        if (
-            scope_name is None
-            or scope_name.lower() in ("results", CANDIDATES_NAME)
-            or self._is_statustable(scope_name)
-            or self.is_bookmark(scope_name)
-        ):
-            return
-        raise OptionError(
-            f"{scope_name!r} is not a bookmark, status table, {CANDIDATES_NAME} or Results in this database."
-        )
-
     def _get_scope_poses_query(self, scope_name: str, alias: str = "") -> str:
         """
         Returns the pose_id-selecting subquery for a selection name, in any case:
@@ -3368,6 +4342,9 @@ class StorageManager(ABC):
         Args:
             scope_name (str | None): bookmark name, status table name, or None/"Results" for all results
             alias (str): attached-database alias to qualify the table with
+
+        Raises:
+            OptionError: if scope_name is none of these in that database
 
         Returns:
             str: query selecting the pose_ids in that scope
@@ -3379,12 +4356,13 @@ class StorageManager(ABC):
             prefix = f"{alias}." if alias else ""
             return f"SELECT pose_id FROM {prefix}Accepted UNION SELECT pose_id FROM {prefix}Maybe"
         if self._is_statustable(scope_name):
-            # _is_statustable only returns True for the three known
-            # statuses.values(), so the interpolation below is injection-safe.
-            # Status tables are created capitalized, .capitalize() maps the
-            # lowercased status value back to the real table name.
             prefix = f"{alias}." if alias else ""
             return f"SELECT pose_id FROM {prefix}{scope_name.capitalize()}"
+        db_name = None if alias in ("", "main") else alias
+        if scope_name.lower() not in self.get_all_bookmark_names(db_name):
+            raise OptionError(
+                f"{scope_name!r} is not a bookmark, status table, {CANDIDATES_NAME} or Results in this database."
+            )
         return self.QueryBuilder.bookmark_query(scope_name.lower(), alias)
 
     def _generate_interaction_bitvectors(self, pose_ids: tuple[str]) -> dict:
@@ -3511,7 +4489,7 @@ class StorageManager(ABC):
 
         Uses the (interaction_id, pose_id) covering index: for each candidate pose SQLite
         does a fast point-lookup instead of materializing the full interaction result set.
-        For selective energy filters this is 10–100x faster than the IN (subquery) approach.
+        For selective energy filters this is 10-100x faster than the IN (subquery) approach.
 
         Args:
             include_groups (list[list[int]]): each inner list is a group of interaction_ids
@@ -3623,29 +4601,16 @@ class StorageManager(ABC):
             logger.warning(
                 f"The bookmark {name} already exists, and will be overwritten by the current filter."
             )
-            old_filter_id = self.conn.execute(
-                "SELECT filter_id FROM Filters WHERE name = ?", (name.lower(),)
-            ).fetchone()[0]
-
-        # pre-release 3.0.0 databases may lack the replay columns, add them once
-        if not self._filters_columns_checked:
-            self.ensure_filters_columns()
+            lookup = self.QueryBuilder()
+            lookup.SELECT("filter_id").FROM("Filters")
+            lookup.WHERE("name = ?", name.lower())
+            old_filter_id = self.conn.execute(*lookup.build()).fetchone()[0]
 
         last_ids = self.last_row_ids()
         self._begin_transaction()
-        new_filter_id = self.conn.execute(
-            "SELECT COALESCE(MAX(filter_id), 0) + 1 FROM Filters"
-        ).fetchone()[0]
-
-        # replay record, shared by every bookmark the current public call writes
-        definition = call_id = None
-        if self._call_record is not None:
-            if self._call_record["call_id"] is None:
-                self._call_record["call_id"] = self.conn.execute(
-                    "SELECT COALESCE(MAX(call_id), 0) + 1 FROM Filters"
-                ).fetchone()[0]
-            definition = self._call_record["definition"]
-            call_id = self._call_record["call_id"]
+        lookup = self.QueryBuilder()
+        lookup.SELECT("COALESCE(MAX(filter_id), 0) + 1").FROM("Filters")
+        new_filter_id = self.conn.execute(*lookup.build()).fetchone()[0]
 
         insert_query = self.QueryBuilder()
         insert_query.INSERT_INTO(
@@ -3655,9 +4620,6 @@ class StorageManager(ABC):
             "query",
             "filters",
             "filter_window",
-            "definition",
-            "call_id",
-            "created",
         ).RETURNING("filter_id")
 
         # insert filter info, return filter_id
@@ -3670,18 +4632,11 @@ class StorageManager(ABC):
                 json.dumps(filters),
                 # None when clustering all results; stored as filter_results does
                 (input_bookmark or "Results").lower(),
-                definition,
-                call_id,
-                # explicit, since a column added by ensure_filters_columns has no
-                # default; UTC so both backends agree
-                datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
             ),
         ).fetchone()[0]
 
-        # single-pass INSERT — no COUNT pre-flight. SQLite also stores ligand_id
-        # (carried for free by the filter query's Results scan) so passing-ligand
-        # counts avoid a JOIN back into the row-store Results table.
-        if self._filtered_poses_has_ligand_id:
+        # single-pass INSERT, no COUNT pre-flight
+        if self.dialect == "sqlite":
             insert_poses = f"""
                 WITH results_poses AS (
                     {query})
@@ -3702,62 +4657,27 @@ class StorageManager(ABC):
             self.delete_rows_after(last_ids)
             raise
 
-        # O(1) existence check — works for both SQLite and DuckDB
-        row = self.conn.execute(
-            "SELECT 1 FROM Filtered_poses WHERE filter_id = ? LIMIT 1", (filter_id,)
-        ).fetchone()
+        lookup = self.QueryBuilder()
+        lookup.SELECT("1").FROM("Filtered_poses")
+        lookup.WHERE("filter_id = ?", filter_id).LIMIT(1)
+        row = self.conn.execute(*lookup.build()).fetchone()
 
         if row is None:
-            # Nothing matched. Reusing a bookmark name still means replacement,
-            # so remove both the empty new entry and the superseded selection.
-            self.conn.execute("DELETE FROM Filters WHERE filter_id = ?", (filter_id,))
-            if old_filter_id is not None:
-                self.conn.execute(
-                    "DELETE FROM Filtered_poses WHERE filter_id = ?", (old_filter_id,)
-                )
-                self.conn.execute(
-                    "DELETE FROM Filters WHERE filter_id = ?", (old_filter_id,)
-                )
-            self.conn.commit()
-            return 0
+            # reusing a bookmark name still means replacement
+            delete = self.QueryBuilder()
+            delete.DELETE_FROM("Filters").WHERE("filter_id = ?", filter_id)
+            self.conn.execute(*delete.build())
 
-        # Results exist — now safe to remove the old bookmark atomically
+        # remove the old bookmark atomically
         if old_filter_id is not None:
-            self.conn.execute(
-                "DELETE FROM Filtered_poses WHERE filter_id = ?", (old_filter_id,)
-            )
-            self.conn.execute(
-                "DELETE FROM Filters WHERE filter_id = ?", (old_filter_id,)
-            )
+            for table in ("Filtered_poses", "Filters"):
+                delete = self.QueryBuilder()
+                delete.DELETE_FROM(table).WHERE("filter_id = ?", old_filter_id)
+                self.conn.execute(*delete.build())
 
         self.conn.commit()
-        return 1
-
-    def _get_possible_output_columns(self, tables=["Results", "Ligands"]):
-        """
-        Gets all column names from given tables
-
-        Args:
-            tables (list, optional): Defaults to ["Results", "Ligands"].
-
-        Returns:
-            columns (list[str]): list of column names for all listed tables
-            columns_with_tablename (list[str.format]): needs formatted with table_alias (one per table) for use
-        """
-        columns = []
-        columns_with_tablename = []
-        for table in tables:
-            columns_info = self._fetch_table_column_names(table)
-            columns.extend(columns_info)
-            columns_with_tablename.extend(
-                [
-                    ("{{{table_alias}_alias}}.{col}".format(col=col, table_alias=table))
-                    for col in columns_info
-                ]
-            )
-
-        return columns, columns_with_tablename
-
+        return 0 if row is None else 1
+    
     def _stream_query(self, query: str, batch_size: int = 1000):
         """
         cursor stream generator
@@ -3791,7 +4711,7 @@ class StorageManager(ABC):
         """
         return pd.read_sql_query(sql, self.conn)
 
-    def _delete_pose_screening_data(self, pose_ids) -> None:
+    def _delete_pose_screening_data(self, pose_ids: list[int]):
         """Delete status assignments and comments for the given poses, e.g. before
         those poses are replaced by duplicate_handling="replace".
 
@@ -3809,8 +4729,24 @@ class StorageManager(ABC):
                 )
 
     def _max_id(self, table: str, column: str) -> int:
-        """Returns the largest id in a table column, 0 if the table is empty."""
-        return self.db_query(f"SELECT COALESCE(MAX({column}), 0) FROM {table}").fetchone()[0]
+        '''
+        _summary_
+
+
+        
+        '''
+        """Returns the largest id in a table column, 0 if the table is empty.
+
+        Args:
+            table (str): _description_
+            column (str): which column to get max id for
+
+        Returns:
+                int
+        """
+        return self.db_query(
+            f"SELECT COALESCE(MAX({column}), 0) FROM {table}"
+        ).fetchone()[0]
 
     @staticmethod
     def _decode_flexres_column(value) -> list:
@@ -3915,24 +4851,72 @@ class StorageManager(ABC):
         cutoff = self._calc_percentile_cutoff(percentile, column)
         accepted_count = int(percentile * ligand_count / 100)
         return cutoff, "<=" if accepted_count > 0 else "<"
+   
+    def _calc_percentile_cutoff(self, percentile: float, column="docking_score"):
+        """
+        Will return the per-ligand cutoff for a percentile of a numeric column, including custom columns.
+        Keeps floor(percentile * ligand count) ligands, so the cutoff is the best value of the last ligand kept.
+        If that count is zero it returns the best value, and the caller compares exclusively to keep no ligands.
 
-    def _format_output_fields(
-        self, outfields: Union[str, list], results_alias="R", ligands_alias="L"
-    ) -> list:
-        """Handles string or list input of column names to be outputted, will make sure ligname
-        is in the list, and make sure all options are valid
-
-        Returns:
-            list: column names formatted with table aliases
+        Args:
+            percentile (float): cutoff percentile
+            column (str, optional): numeric Results or custom column. Defaults to "docking_score".
 
         Raises:
-            OptionError
+            OptionError: if column is not numeric
+            StorageError: if no ligand has a value for column
+
+        Returns:
+            float: cutoff value for the percentile
+        """
+        per_ligand, fields = self._numeric_column_query([column], None)
+        if not fields:
+            raise OptionError(
+                f"Requested column {column} is not a numeric Results column, percentiles cannot be calculated."
+            )
+        field = fields[column]
+        aggregate = "MIN" if column.lower() in MINIMIZED_COLUMNS else "MAX"
+        direction = "ASC" if aggregate == "MIN" else "DESC"
+        per_ligand.SELECT(f"{aggregate}({field}) AS best_value").WHERE(
+            f"{field} IS NOT NULL"
+        ).GROUP_BY("Results.ligand_id")
+        per_ligand_sql, params = per_ligand.build()
+
+        ligand_count = self.db_query(
+            f"SELECT COUNT(*) FROM ({per_ligand_sql}) per_ligand", params
+        ).fetchone()[0]
+        if ligand_count == 0:
+            raise StorageError(
+                f"Cannot calculate a percentile, no ligand has a value for {column}."
+            )
+
+        accepted_count = int(percentile * ligand_count / 100)
+        cutoff, value_type = self.db_query(
+            f"""SELECT best_value, typeof(best_value) FROM ({per_ligand_sql}) per_ligand
+            ORDER BY best_value {direction} LIMIT 1 OFFSET ?""",
+            params + [max(accepted_count - 1, 0)],
+        ).fetchone()
+        if self.dialect == "duckdb" and value_type == "FLOAT":
+            # DuckDB FLOAT is 4 bytes, -6.66 reads back as -6.659999847412109 and compares wrongly, its shortest form compares exactly
+            cutoff = float(str(np.float32(cutoff)))
+        logger.debug(f"{column} percentile cutoff is {cutoff}")
+        return cutoff
+
+    def _format_output_fields(self, outfields: str | list) -> list[str]:
+        """
+        Handles string or list input of column names to be outputted, will make sure ligname
+        is in the list, and make sure all options are valid
+
+        Args:
+            outfields (str | list): column names, or None for ligname and docking_score
+
+        Returns:
+            list[str]: valid column names, including custom pose columns
         """
         if outfields is None:
             outfields_list = ["ligname", "docking_score"]
         elif isinstance(outfields, str):
-            outfields = outfields.replace(" ", "")
-            outfields_list = outfields.split(",")
+            outfields_list = [col.strip() for col in outfields.split(",")]
         elif isinstance(outfields, (list, tuple)):
             outfields_list = list(outfields)
         else:
@@ -3943,21 +4927,16 @@ class StorageManager(ABC):
             outfields_list = ["ligname", "docking_score"]
         if "ligname" not in [field.lower() for field in outfields_list]:
             outfields_list.insert(0, "ligname")
-        possible_columns, table_formatted_columns = self._get_possible_output_columns()
-        table_formatted_outfields = []
+        possible_columns = self.get_queryable_columns()
+        valid_outfields = []
         for outfield in outfields_list:
             if outfield.lower() in possible_columns:
-                table_formatted_outfields.append(
-                    table_formatted_columns[possible_columns.index(outfield.lower())]
-                )
+                valid_outfields.append(outfield)
             else:
                 logger.warning(
                     f"{outfield} is not a valid output option, and will be removed from the output columns. Please see rt_process_vs.py --help for allowed options"
                 )
-        return [
-            outfield.format(Ligands_alias=ligands_alias, Results_alias=results_alias)
-            for outfield in table_formatted_outfields
-        ]
+        return valid_outfields
 
     def _db_compatible_for_merge(self, merging_db_alias: str) -> bool:
         """Whether the database being merged in is compatible with this one.
@@ -3996,6 +4975,34 @@ class StorageManager(ABC):
             return False
         return True
 
+    def _custom_column_conflicts(self, merging_db_alias: str) -> list[str]:
+        """
+        Will return custom pose columns that both databases have, but with different types
+
+        Args:
+            merging_db_alias (str): alias under which the merging database is attached
+
+        Returns:
+            list[str]: names of the clashing columns, empty if there are none
+        """
+        if not self._is_table("custom_pose_data"):
+            return []
+        main_columns = {
+            name.lower(): sql_type.upper()
+            for name, sql_type in self.fetch_dynamic_table_column_names(
+                "custom_pose_data"
+            ).items()
+        }
+        merging_columns = self.fetch_dynamic_table_column_names(
+            "custom_pose_data", merging_db_alias
+        )
+        return [
+            name
+            for name, sql_type in merging_columns.items()
+            if name.lower() in main_columns
+            and main_columns[name.lower()] != sql_type.upper()
+        ]
+
     def _rollback_merge(self, merge_id: int, last_ids: dict):
         """
         Remove all data inserted by a specific merge session
@@ -4010,404 +5017,18 @@ class StorageManager(ABC):
         self.conn.commit()
         self._sync_auto_increment_state()
 
-    # endregion
+    def _safe_quoting(self, text: str) -> str:
+        """
+        Applies safe quotation marks for database strings that may have space or quotation marks
+        in places that make them sql unsafde
 
-    # region virtual private methods
-    @abstractmethod
-    def _create_connection(self):
-        """Creates database connection to self.db_file
+        Args:
+            text (str): string
 
         Returns:
-            <db type>conn: Connection object to self.db_file
-
-        Raises:
-            DatabaseConnectionError
+            str: db safe string
         """
-        ...
-
-    @abstractmethod
-    def _begin_transaction(self):
-        """
-        Begin a transaction
-        """
-        ...
-
-    @abstractmethod
-    def _rollback(self):
-        """
-        Roll back transaction
-        """
-        ...
-
-    @abstractmethod
-    def _insert_db_properties(self, docking_mode: str, number_of_poses: str):
-        """Insert db properties into database properties table
-
-        Args:
-            docking_mode (str): docking mode for the current dataset being written
-            number_of_poses (str): number of poses written to database in current session, either "all" or specified max_poses
-        """
-        ...
-
-    @abstractmethod
-    def _create_temporary_results_tables(self):
-        """
-        Creates temporary tables for results and interactions, which will be
-        used for staging incoming data.
-        """
-        ...
-
-    @abstractmethod
-    def _insert_results_in_temp_tables(
-        self, results_array: list, interactions_array: list
-    ):
-        """
-        Inserts docking results and interactions into their respective
-        temporary tables
-
-        Args:
-            results_array (list): list of result rows
-            interactions_array (list): list of interaction rows
-        """
-        ...
-
-    @abstractmethod
-    def _move_tempresults_to_database(self):
-        """Inserts data from the temporary results tables to their permanent
-        database equivalents"""
-        ...
-
-    @abstractmethod
-    def _delete_new_duplicate_results(self):
-        """Checks if a pose is uniquely represented in the Results table,
-        and deletes it from the staged incoming data if duplicated.
-        Based on the following columns:
-        ligname,
-        receptor,
-        """
-        ...
-
-    @abstractmethod
-    def _delete_old_duplicate_results(self):
-        """Checks if a pose is uniquely represented in the Results table,
-        and deletes it from Results if duplicated.
-        Based on the following columns:
-        ligname,
-        receptor,
-        pose_coordinates,
-        flexible_res_coordinates
-        """
-        ...
-
-    @abstractmethod
-    def _insert_interactions(self, interactions: list[tuple]):
-        """
-        Inserts interaction tuples with pose_id s (IMPORTANT) into the interaction table.
-
-        Args:
-            interactions (list[tuple]): _description_
-        """
-        ...
-
-    def _update_interaction_counts(self, data: list[dict]):
-        """
-        Data is a dict that is expected to contain pose_id, num_int, and num_hb as keys.
-
-        Args:
-            data (list[dict]): _description_
-        """
-
-    @abstractmethod
-    def _insert_completed_poses(self, pose_ids: list[tuple], tracking_table: str):
-        """
-        Inserts processed poses into process tracking table
-
-        Args:
-            pose_ids (list[int]): _description_
-        """
-        ...
-
-    def _set_ringtail_db_schema_version(self, db_version: str = "3.0.0"):
-        """
-        Will check current storage manager db schema version and only set if it
-        is compatible with the code base version (i.e., version(ringtail)).
-
-        Args:
-            db_version (str, optional): _description_. Defaults to "3.0.0".
-
-        Raises:
-            StorageError: _description_
-        """
-        pass
-
-    @abstractmethod
-    def _insert_ligands(self, ligands: list):
-        """Takes array of ligand rows, inserts into Ligands table.
-
-        Args:
-            ligand_array (list[list]): list of lists containing formatted ligand rows
-
-        """
-        ...
-
-    def _create_indices(self):
-        """
-        Creates specific indices on tables for those databases that use indices
-        """
-        pass
-
-    @abstractmethod
-    def _insert_receptors(self, receptor_array: list):
-        """Takes array of receptor rows, inserts into Receptors table
-
-        Args:
-            receptor_array (list): List of lists
-                containing formatted receptor rows
-        """
-        ...
-
-    @abstractmethod
-    def _insert_interaction_index_rows(self, interactions: list):
-        """
-        Writes unique interactions to database
-
-        Args:
-            interactions (list): list of InteractionRecord or dicts with interaction description fields
-        """
-        ...
-
-    def _delete_nontables(self):
-        """
-        Deletes objects in the database that are not tables
-        """
-        pass
-
-    def _calc_percentile_cutoff(self, percentile: float, column="docking_score"):
-        """Return the discrete per-ligand cutoff for a percentile.
-
-        The historical filter retained ``floor(percentile * ligand_count)``
-        ligands. The cutoff is therefore the last accepted per-ligand value. If
-        that count is zero, the best value is returned so the filtering caller
-        can use an exclusive comparison and retain no ligands.
-
-        Args:
-            percentile (float): cutoff percentile
-            column (str, optional): string indicating column for percentile to be calculated over
-
-        Returns:
-            float: effective cutoff value of results based on percentile
-        """
-        column_spec = RESULTS_SCHEMA.columns.get(column)
-        if column_spec is None or column_spec.sql_type not in NUMERIC_TYPES:
-            raise OptionError(
-                f"Requested column {column} is not a numeric Results column, "
-                "percentiles cannot be calculated."
-            )
-
-        row = self.db_query(
-            "SELECT COUNT(*) FROM (SELECT ligand_id FROM Results GROUP BY ligand_id)"
-        ).fetchone()
-        ligand_count = int(row[0])
-        if ligand_count == 0:
-            raise StorageError("Cannot calculate a percentile for an empty database.")
-
-        accepted_count = int(percentile * ligand_count / 100)
-        offset = max(accepted_count - 1, 0)
-        aggregate = "MIN" if column in MINIMIZED_COLUMNS else "MAX"
-        direction = "ASC" if aggregate == "MIN" else "DESC"
-        query = f"""
-            SELECT best_value
-            FROM (
-                SELECT {aggregate}({column}) AS best_value
-                FROM Results
-                GROUP BY ligand_id
-            ) per_ligand
-            ORDER BY best_value {direction}
-            LIMIT 1 OFFSET ?
-        """
-        cutoff = self.db_query(query, (offset,)).fetchone()[0]
-        if self.dialect == "duckdb":
-            # DuckDB stores FLOAT in 4 bytes, so -6.66 reads back as -6.659999847412109,
-            # which DuckDB compares wrongly, while the 4-byte value's shortest form compares exactly
-            cutoff = float(str(np.float32(cutoff)))
-        logger.debug(f"{column} percentile cutoff is {cutoff}")
-        return cutoff
-
-    @abstractmethod
-    def _cluster_exists(
-        self, cluster_name: str, cluster_window: str
-    ) -> Union[int, None]:
-        """
-        Checks if a cluster already exists, based on what window was clustered over,
-        and the standardized cluster name. Method will not work if cluster name starts
-        to be non-standardized
-
-        Args:
-            cluster_name (str):
-            cluster_window (str):
-
-        Returns:
-            int: number of clusters in that cluster if any, else None
-        """
-        ...
-
-    @abstractmethod
-    def _insert_new_cluster_info(
-        self, name: str, description: str, cluster_window: str, length: int
-    ) -> int:
-        """
-        Inserts the basic info about a clustering exercise, but not the clustered data itself
-
-        Args:
-            name (str): name of cluster (standardized)
-            description (str): placeholder for if/when more info is needed about clusters
-            cluster_window (str): what was clustered over, bookmark or all results
-            length (int): number of clusters
-
-        Returns:
-            int: cluster id of the new inserted cluster
-        """
-        ...
-
-    @abstractmethod
-    def _insert_clusters(self, cluster_groups: list, pose_rows: list):
-        """
-        Inserts all cluster data, including each grouping and its representative
-        pose, and all poses involved and which clusters they belong to
-
-        Args:
-            cluster_groups (list): each cluster from the clustering exercise
-            pose_rows (list): pose and cluster id and group id
-        """
-        ...
-
-    @abstractmethod
-    def _delete_cluster(self, cluster_id: int):
-        """
-        Deletes all data associated with a cluster: Pose_clusters,
-        Cluster_groups, and Clusters rows for the given cluster_id.
-
-        Args:
-            cluster_id (int): cluster id to delete
-        """
-        ...
-
-    @abstractmethod
-    def _attach_db(self, new_db: str, new_db_alias: str = "attached_db") -> str:
-        """Attaches new database file to current database
-
-        Args:
-            new_db (str): file name for database to attach
-            new_db_name (str): name of new database
-
-        """
-        ...
-
-    @abstractmethod
-    def _get_merge_id(self, mergingdb_path: str) -> int:
-        """
-        Gets the merge id for the databse in given path
-
-        Args:
-            mergingdb_path (str): path to merging (secondary) database
-
-        Returns:
-            int: merge id returend by database
-        """
-        ...
-
-    @abstractmethod
-    def _merging_receptors_compatible(self) -> str:
-        """
-        Checks if the receptor names in the two databases are a mathc
-
-        Returns:
-            str: returns True or False string
-        """
-        ...
-
-    @abstractmethod
-    def _merge_db_properties_table(self, merge_id: int):
-        """
-        Merges database properties table, but importantly will not check for property compatibility
-
-        Args:
-            merge_id (int): merge session id
-
-        Raises:
-            MergeError
-        """
-        ...
-
-    @abstractmethod
-    def _merge_ligands_and_results_tables(self, merge_id: int):
-        """
-        Merges first the Ligands table, then the Results table, maintaining ligand_id and pose_id as primary keys,
-        where their relationship to the original PK is kept track of in the mering datble. Duplicate ligands will maintain
-        the ligand_id from the main database.
-
-        Args:
-            merge_id (int): merge session id
-
-        Raises:
-            MergeError
-        """
-        ...
-
-    @abstractmethod
-    def _merge_interaction_tables(self, merge_id: int):
-        """
-        Merges the interaction tables. Interaction definitions are unique and independent of the Results table, so we only
-        insert those that are new with updated PK, and assign existing interaction_ids to those already described in primary db
-
-        Args:
-            merge_id (int): merge session id
-
-        Raises:
-            MergeError
-        """
-        ...
-
-    @abstractmethod
-    def _sync_auto_increment_state(self):
-        """Reset any auto incremented sequences or counts according to last successful merge"""
-        ...
-
-    @abstractmethod
-    def _cleanup_storage(
-        self, attached_db_alias: str = None, vacuum: bool = None, reindex=False
-    ):
-        """
-        Cleans up storage, especially useful for situations where two databases
-        hvae been connected/attached. Will detach the database, reindex main database,
-        and vacuum the file if requested.
-
-        Args:
-            attached_db (str, optional): Name of attached database, if any. Defaults to None.
-            vacuum (bool, optional): rebuilds db file to minimize space. Defaults to None.
-            reindex (bool, optional): deletes and reruns all indixes. Defaults to False.
-
-        """
-        ...
-
-    @abstractmethod
-    def _crossref_bookmark_builder(self, ligand_list: list[str]) -> str:
-        """
-        creates formatted sql selecting all poses of the given ligands, for the crossreferencing bookmark
-
-        Args:
-            ligand_list (list[str]): list of ligand names to be considered
-
-        Returns:
-            str: formatted sql
-        """
-        ...
-
-    @abstractmethod
-    def _remove_screening_tables(self): ...
-
-    @abstractmethod
-    def _create_screening_tables(self): ...
+        return '"' + text.replace('"', '""') + '"'
 
     @staticmethod
     def _serialize_pose_coordinates(coords):
@@ -4467,5 +5088,147 @@ class StorageManager(ABC):
             raise
         except Exception as e:
             raise StorageError(f"Error while creating or connecting to database: {e}.")
+
+    # endregion
+
+    # region virtual private methods
+    @abstractmethod
+    def _create_connection(self):
+        """Creates database connection to self.db_file
+
+        Returns:
+            <db type>conn: Connection object to self.db_file
+
+        Raises:
+            DatabaseConnectionError
+        """
+        ...
+
+    @abstractmethod
+    def _begin_transaction(self):
+        """
+        Begin a transaction
+        """
+        ...
+
+    @abstractmethod
+    def _rollback(self):
+        """
+        Roll back transaction
+        """
+        ...
+
+    @abstractmethod
+    def _create_temporary_results_tables(self):
+        """
+        Creates temporary tables for results and interactions, which will be
+        used for staging incoming data.
+        """
+        ...
+
+    @abstractmethod
+    def _insert_results_in_temp_tables(
+        self, results_array: list, interactions_array: list
+    ):
+        """
+        Inserts docking results and interactions into their respective
+        temporary tables
+
+        Args:
+            results_array (list): list of result rows
+            interactions_array (list): list of interaction rows
+        """
+        ...
+
+    @abstractmethod
+    def _move_tempresults_to_database(self):
+        """Inserts data from the temporary results tables to their permanent
+        database equivalents"""
+        ...
+
+    @abstractmethod
+    def _insert_interactions(self, interactions: list[tuple]):
+        """
+        Inserts interaction tuples with pose_id s (IMPORTANT) into the interaction table.
+
+        Args:
+            interactions (list[tuple]): _description_
+        """
+        ...
+
+    @abstractmethod
+    def _update_interaction_counts(self, data: list[dict]):
+        """
+        Data is a dict that is expected to contain pose_id, num_int, and num_hb as keys.
+
+        Args:
+            data (list[dict]): _description_
+        """
+        ...
+
+    @abstractmethod
+    def _insert_ligands(self, ligands: list):
+        """Takes array of ligand rows, inserts into Ligands table.
+
+        Args:
+            ligand_array (list[list]): list of lists containing formatted ligand rows
+
+        """
+        ...
+
+    def _create_indices(self):
+        """
+        Creates specific indices on tables for those databases that use indices
+        """
+        pass
+
+    @abstractmethod
+    def _insert_interaction_index_rows(self, interactions: list):
+        """
+        Writes unique interactions to database
+
+        Args:
+            interactions (list): list of InteractionRecord or dicts with interaction description fields
+        """
+        ...
+
+    def _delete_nontables(self):
+        """
+        Deletes objects in the database that are not tables
+        """
+        pass
+
+    @abstractmethod
+    def _attach_db(self, new_db: str, new_db_alias: str = "attached_db") -> str:
+        """Attaches new database file to current database
+
+        Args:
+            new_db (str): file name for database to attach
+            new_db_name (str): name of new database
+
+        """
+        ...
+
+    @abstractmethod
+    def _sync_auto_increment_state(self):
+        """Reset any auto incremented sequences or counts according to last successful merge"""
+        ...
+
+    @abstractmethod
+    def _cleanup_storage(
+        self, attached_db_alias: str = None, vacuum: bool = None, reindex=False
+    ):
+        """
+        Cleans up storage, especially useful for situations where two databases
+        hvae been connected/attached. Will detach the database, reindex main database,
+        and vacuum the file if requested.
+
+        Args:
+            attached_db (str, optional): Name of attached database, if any. Defaults to None.
+            vacuum (bool, optional): rebuilds db file to minimize space. Defaults to None.
+            reindex (bool, optional): deletes and reruns all indixes. Defaults to False.
+
+        """
+        ...
 
     # endregion

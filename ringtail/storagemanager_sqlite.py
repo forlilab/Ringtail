@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 #
-# Ringtail storage adaptors
+# Ringtail storage adaptor for SQLite3
 #
 
 from .logutils import get_logger
@@ -13,7 +13,6 @@ import json
 import numpy as np
 from packaging.version import Version
 from rdkit import Chem
-from typing import Union
 from .exceptions import (
     StorageError,
     DatabaseInsertionError,
@@ -57,10 +56,6 @@ class StorageManagerSQLite(StorageManager):
         conn (SQLite.conn): Connection to database
     """
 
-    # SQLite denormalizes ligand_id into Filtered_poses to avoid a 22.7GB row-store
-    # JOIN when counting passing ligands. See StorageManager._filtered_poses_has_ligand_id.
-    _filtered_poses_has_ligand_id = True
-
     QueryBuilder = QueryBuilderSQLite
 
     def __init__(
@@ -95,10 +90,14 @@ class StorageManagerSQLite(StorageManager):
 
         self.db_update(sql_insert, ligands, commit=False)
 
-    def _create_temporary_results_tables(self):
+    def _create_temporary_results_tables(
+        self, custom_columns: dict[str, type] | None = None
+    ):
         """
         Creates temporary tables for results and interactions, which will be
-        used for staging incoming data.
+        used for staging incoming data, uncluding custom data if provided in the docking files.
+        Args:
+            custom_columns (dict[str, type] | None, optional): col: type if any custom columns. Defaults to None.
         """
 
         create_temp_results = """
@@ -151,8 +150,30 @@ class StorageManagerSQLite(StorageManager):
         self.db_query(create_temp_interactions)
         self.db_query(create_temp_mapping_table)
 
+        self.db_query("DROP TABLE IF EXISTS Custom_temp")
+        if custom_columns:
+            sql_types = {
+                int: "INTEGER",
+                float: "DOUBLE",
+                bool: "DOUBLE",
+                str: "VARCHAR",
+            }
+            columns = []
+            for name, python_type in custom_columns.items():
+                quoted_name = self._safe_quoting(name)
+                columns.append(f"{quoted_name} {sql_types[python_type]}")
+
+            column_definitions = ",\n".join(columns)
+            create_temp_custom = f"""
+            CREATE TEMP TABLE Custom_temp({column_definitions});
+            """
+            self.db_query(create_temp_custom)
+
     def _insert_results_in_temp_tables(
-        self, results_array: list[dict], interactions_array
+        self,
+        results_array: list[dict],
+        interactions_array: list,
+        custom_data: list | None = None,
     ):
         """
         Inserts docking results and interactions into their respective
@@ -161,6 +182,7 @@ class StorageManagerSQLite(StorageManager):
         Args:
             results_array (list): list of result rows
             interactions_array (list): list of interaction rows
+            custom_data (list | None, optional): custom data if any. Defaults to None.
         """
         temp_results_insert = """
             INSERT INTO Results_temp(
@@ -190,7 +212,13 @@ class StorageManagerSQLite(StorageManager):
             """
         # pack pose_coordinates (a list of [x,y,z] floats) into a float32 BLOB
         packed = [
-            tuple(r._replace(pose_coordinates=self._serialize_pose_coordinates(r.pose_coordinates)))
+            tuple(
+                r._replace(
+                    pose_coordinates=self._serialize_pose_coordinates(
+                        r.pose_coordinates
+                    )
+                )
+            )
             for r in results_array
         ]
         self.db_update(temp_results_insert, packed, commit=False)
@@ -212,6 +240,16 @@ class StorageManagerSQLite(StorageManager):
         self.db_update(
             temp_int_insert, [tuple(r) for r in interactions_array], commit=False
         )
+
+        if custom_data:
+            columns = list(dict.fromkeys(key for entry in custom_data for key in entry))
+            quoted_columns = [self._safe_quoting(col) for col in columns]
+            rows = [tuple(entry.get(col) for col in columns) for entry in custom_data]
+            placeholders = ", ".join("?" for _ in columns)
+            temp_custom_insert = f"""
+                INSERT INTO Custom_temp ({",".join(quoted_columns)})
+                VALUES ({placeholders});"""
+            self.db_update(temp_custom_insert, rows, commit=False)
 
     def _move_tempresults_to_database(self):
         """Inserts data from the temporary results tables to their permanent
@@ -292,100 +330,38 @@ class StorageManagerSQLite(StorageManager):
             mapping,
         )
         self.db_query(temp_to_interaction)
+        # first check if we need to add new columns to
 
+        has_custom = self._check_for_custom_data()
+        if has_custom:
+            identifiers = {"ligname", "run_number", "pose_rank"}
+            custom_columns = [
+                name
+                for name in self.fetch_dynamic_table_column_names("Custom_temp")
+                if name.lower() not in identifiers
+            ]
+            quoted_columns = [self._safe_quoting(name) for name in custom_columns]
+            insert_columns = ", ".join(quoted_columns)
+            select_columns = ", ".join(f"CT.{col}" for col in quoted_columns)
+            temp_to_custom_pose_data = f"""
+                INSERT INTO custom_pose_data(pose_id, {insert_columns})
+                SELECT M.pose_id, {select_columns}
+                FROM Custom_temp AS CT
+                JOIN pose_map AS M
+                    ON CT.pose_rank = M.pose_rank
+                    AND CT.run_number = M.run_number
+                JOIN Ligands AS L
+                    ON M.ligand_id = L.ligand_id
+                    AND CT.ligname = L.ligname;"""
+            self.db_query(temp_to_custom_pose_data)
         # clear temp tables
         self.db_query("DELETE FROM pose_map")
         self.db_query("DELETE FROM Interactions_temp")
         self.db_query("DELETE FROM Results_temp")
+        if has_custom:
+            self.db_query("DELETE FROM Custom_temp")
 
-    def _delete_new_duplicate_results(self):
-        """Checks if a pose is uniquely represented in the Results table,
-        and deletes it from the staged incoming data if duplicated.
-        Based on the following columns:
-        ligname,
-        receptor,
-        pose_coordinates,
-        flexible_res_coordinates
-        """
-        delete_int_sql = """
-        DELETE FROM Interactions_temp
-        WHERE EXISTS (
-            SELECT 1
-            FROM Results_temp AS RT
-            JOIN Results AS R
-                ON (RT.receptor = R.receptor
-                    OR (RT.receptor IS NULL AND R.receptor IS NULL))
-                AND RT.pose_coordinates     = R.pose_coordinates
-                AND (RT.flexible_res_coordinates = R.flexible_res_coordinates
-                    OR (RT.flexible_res_coordinates IS NULL
-                        AND R.flexible_res_coordinates IS NULL))
-            JOIN Ligands AS L
-                ON RT.ligname = L.ligname
-                AND R.ligand_id = L.ligand_id
-            WHERE 
-                RT.ligname   = Interactions_temp.ligname
-                AND RT.pose_rank = Interactions_temp.pose_rank
-                AND RT.run_number = Interactions_temp.run_number
-        );
-        """
-        delete_res_sql = """
-        DELETE FROM Results_temp AS RT
-        WHERE EXISTS (
-            SELECT 1
-            FROM Results AS R
-            JOIN Ligands AS L
-                ON RT.ligname = L.ligname
-            WHERE 
-                (RT.receptor = R.receptor
-                    OR (RT.receptor IS NULL AND R.receptor IS NULL))
-                AND RT.pose_coordinates     = R.pose_coordinates
-                AND (RT.flexible_res_coordinates = R.flexible_res_coordinates
-                    OR (RT.flexible_res_coordinates IS NULL
-                        AND R.flexible_res_coordinates IS NULL))
-                AND L.ligand_id    = R.ligand_id);
-        """
-        self.db_query(delete_int_sql)
-        self.db_query(delete_res_sql)
 
-    def _delete_old_duplicate_results(self):
-        """Checks if a pose is uniquely represented in the Results table,
-        and deletes it from Results if duplicated.
-        Based on the following columns:
-        ligname,
-        receptor,
-        pose_coordinates,
-        flexible_res_coordinates
-        """
-        duplicate_pose_sql = """
-        SELECT DISTINCT R.pose_id
-        FROM Results AS R
-        JOIN Results_temp AS RT
-            ON (RT.receptor = R.receptor
-                OR (RT.receptor IS NULL AND R.receptor IS NULL))
-            AND RT.pose_coordinates = R.pose_coordinates
-            AND (RT.flexible_res_coordinates = R.flexible_res_coordinates
-                OR (RT.flexible_res_coordinates IS NULL
-                    AND R.flexible_res_coordinates IS NULL))
-        JOIN Ligands AS L
-            ON RT.ligname = L.ligname
-            AND R.ligand_id = L.ligand_id;
-        """
-        delete_pose_ids_list = {
-            row[0] for row in self.db_query(duplicate_pose_sql).fetchall()
-        }
-        placeholders = ",".join("?" for _ in delete_pose_ids_list)
-        if delete_pose_ids_list:
-            # status and comment rows reference the pose, so they go first;
-            # bookmarks were already cleared before adding results
-            self._delete_pose_screening_data(delete_pose_ids_list)
-            self.db_query(
-                f"""DELETE FROM Interactions WHERE pose_id IN ({placeholders});""",
-                tuple(delete_pose_ids_list),
-            )
-            self.db_query(
-                f"""DELETE FROM Results WHERE pose_id IN ({placeholders});""",
-                tuple(delete_pose_ids_list),
-            )
 
     def _insert_interactions(self, interactions: list[tuple]):
         """
@@ -461,52 +437,8 @@ class StorageManagerSQLite(StorageManager):
         """
         self.db_update(insert_sql, data, commit=False)
 
-    def _insert_completed_poses(self, pose_ids: list[tuple], tracking_table: str):
-        """
-        Inserts processed poses into process tracking table
 
-        Args:
-            pose_ids (list[int]): _description_
-        """
-        query = f"""
-        INSERT INTO {tracking_table} (
-        pose_id, hb_cutoff, vdw_cutoff) VALUES (?, ?, ?);
-        """
-        self.db_update(query, pose_ids, commit=False)
 
-    def _insert_receptors(self, receptor_array):
-        """Takes array of receptor rows, inserts into Receptors table
-
-        Args:
-            receptor_array (list): List of lists
-                containing formatted receptor rows
-
-        Raises:
-            DatabaseInsertionError
-        """
-        sql_insert = """INSERT INTO Receptors (
-        recname,
-        box_dim,
-        box_center,
-        grid_spacing,
-        flexible_residues,
-        flexres_atomnames
-        ) VALUES
-        (?,?,?,?,?,?)"""
-        self.db_query(sql_insert, receptor_array, commit=True)
-
-    def _insert_db_properties(self, docking_mode: str, number_of_poses: str):
-        """Insert db properties into database properties table
-
-        Args:
-            docking_mode (str): docking mode for the current dataset being written
-            number_of_poses (str): number of poses written to database in current session, either "all" or specified max_poses
-        """
-        sql_insert = """INSERT INTO db_properties (
-        docking_mode,
-        number_of_poses
-        ) VALUES (?,?);"""
-        self.db_query(sql_insert, [docking_mode, number_of_poses], commit=True)
 
     def _insert_interaction_index_rows(self, interactions: list[dict]):
         """
@@ -551,98 +483,9 @@ class StorageManagerSQLite(StorageManager):
         );"""
         self.db_query(table_sql, commit=True)
 
-    def _cluster_exists(
-        self, cluster_name: str, cluster_window: str
-    ) -> Union[int, None]:
-        """
-        Checks if a cluster already exists, based on what window was clustered over,
-        and the standardized cluster name. Method will not work if cluster name starts
-        to be non-standardized
 
-        Args:
-            cluster_name (str):
-            cluster_window (str):
 
-        Returns:
-            int: number of clusters in that cluster if any, else None
-        """
-        return self.db_query(
-            "SELECT cluster_id FROM Clusters WHERE name=? and cluster_window=?",
-            (
-                cluster_name,
-                cluster_window,
-            ),
-        ).fetchone()
 
-    def _insert_new_cluster_info(
-        self, name: str, description: str, cluster_window: str, length: int
-    ) -> int:
-        """
-        Inserts the basic info about a clustering exercise, but not the clustered data itself
-
-        Args:
-            name (str): name of cluster (standardized)
-            description (str): placeholder for if/when more info is needed about clusters
-            cluster_window (str): what was clustered over, bookmark or all results
-            length (int): number of clusters
-
-        Returns:
-            int: cluster id of the new inserted cluster
-        """
-        return self.db_query(
-            """
-            INSERT INTO Clusters (name, description, cluster_window, num_clusters)
-                       VALUES (?,?,?,?) RETURNING cluster_id;""",
-            (
-                name,
-                description,
-                cluster_window,
-                length,
-            ),
-        ).fetchone()[0]
-
-    def _insert_clusters(self, cluster_groups: list, pose_rows: list):
-        """
-        Inserts all cluster data, including each grouping and its representative
-        pose, and all poses involved and which clusters they belong to
-
-        Args:
-            cluster_groups (list): each cluster from the clustering exercise
-            pose_rows (list): pose and cluster id and group id
-        """
-        self.db_update(
-            """INSERT INTO Cluster_groups VALUES (?,?,?);""",
-            cluster_groups,
-            commit=False,
-        )
-
-        self.db_update(
-            """
-                INSERT INTO Pose_clusters VALUES (?,?,?);
-                """,
-            pose_rows,
-            commit=False,
-        )
-
-    def _delete_cluster(self, cluster_id):
-        # delete all poses and cluster groups associated with cluster id
-        self.conn.execute(
-            """
-            DELETE FROM Pose_clusters WHERE cluster_id = ?;""",
-            (cluster_id,),
-        )
-        # delete representative pose id for each cluster group
-        self.conn.execute(
-            """
-            DELETE FROM Cluster_groups WHERE cluster_id = ?;""",
-            (cluster_id,),
-        )
-        # delete the cluster information
-        self.conn.execute(
-            """
-            DELETE FROM Clusters WHERE cluster_id = ?;""",
-            (cluster_id,),
-        )
 
     def _create_indices(self):
         """Create alternate-key indices ('ak_*') for queryable tables."""
@@ -662,7 +505,9 @@ class StorageManagerSQLite(StorageManager):
         )
 
     def _remove_screening_tables(self):
-        # TODO add pose comment table, status tables
+        '''
+        Deletes all data included in screening such as clusters, filtered data, status assignments, and comments
+        '''
         self._delete_table(POSE_CLUSTERS_SCHEMA.name)
         self._delete_table(CLUSTER_GROUPS_SCHEMA.name)
         self._delete_table(CLUSTERS_SCHEMA.name)
@@ -672,14 +517,6 @@ class StorageManagerSQLite(StorageManager):
         self._delete_table("Maybe")
         self._delete_table("Rejected")
         self._delete_table("Pose_comments")
-
-    def _create_screening_tables(self):
-        """
-        Create the filtering, status and GUI tables a screening session needs.
-        """
-        self._create_filtering_tables()
-        self._create_status_tables()
-        self.ensure_gui_tables()
 
     # endregion
 
@@ -700,26 +537,6 @@ class StorageManagerSQLite(StorageManager):
             for (index_name,) in indices:
                 self.db_query(f"DROP INDEX IF EXISTS {index_name}")
 
-    def _merging_receptors_compatible(self) -> bool:
-        """
-        Checks if the receptor names in the two databases are a mathc
-
-        Returns:
-            bool: True if receptor allows merging
-        """
-        receptorcheck_sql = """
-        SELECT CASE 
-            WHEN Receptors.recname = merging_receptors.recname THEN 'True'
-            ELSE 'False'
-        END AS comparison_result 
-        FROM Receptors 
-        JOIN merging.Receptors AS merging_receptors 
-            ON Receptors.receptor_id = merging_receptors.receptor_id;"""
-        receptor_comp = self.db_query(receptorcheck_sql).fetchone()
-        if receptor_comp:
-            if receptor_comp[0] == "True":
-                return True
-        return False
 
     def _get_merge_id(self, mergingdb_path: str) -> int:
         """
@@ -761,303 +578,8 @@ class StorageManagerSQLite(StorageManager):
         except Exception as e:
             raise StorageError(e) from e
 
-    def _merge_db_properties_table(self, merge_id: int):
-        """
-        Merges database properties table, but importantly will not check for property compatibility
 
-        Args:
-            merge_id (int): merge session id
 
-        Raises:
-            StorageError
-        """
-        try:
-            cur = self.conn.cursor()
-            convert_dbprop_sql = """INSERT INTO PK_conversions (
-                merge_id,
-                table_name,
-                original_pk,
-                merged_pk) SELECT 
-                ?,
-                'db_properties', 
-                DB_write_session,
-                DB_write_session + (SELECT MAX(DB_write_session) FROM db_properties) 
-                FROM merging.db_properties;"""
-            cur.execute(
-                convert_dbprop_sql,
-                (merge_id,),
-            )
-
-            insert_dbprops_sql = """INSERT INTO db_properties (
-                DB_write_session,
-                docking_mode,
-                number_of_poses)
-                SELECT 
-                    (SELECT merged_pk FROM PK_conversions WHERE original_pk = DB_write_session and merge_id = ? and table_name = 'db_properties'),
-                    docking_mode,
-                    number_of_poses
-                FROM merging.db_properties;"""
-            cur.execute(insert_dbprops_sql, (merge_id,))
-        except Exception as e:
-            raise StorageError(
-                "Error encountered while merging db_properties table"
-            ) from e
-
-    def _merge_ligands_and_results_tables(self, merge_id: int):
-        """
-        Merges first the Ligands table, then the Results table, maintaining ligand_id and pose_id as primary keys,
-        where their relationship to the original PK is kept track of in the mering datble. Duplicate ligands will maintain
-        the ligand_id from the main database.
-
-        Args:
-            merge_id (int): merge session id
-
-        Raises:
-            StorageError
-        """
-        # convert ligand_ids and log
-        convert_ligand_ids_sql = """INSERT INTO PK_conversions (
-        merge_id,
-        table_name,
-        original_pk,
-        merged_pk) SELECT 
-        ?,
-        'Ligands', 
-        ligand_id,
-            CASE 
-                WHEN EXISTS (
-                    SELECT 1
-                    FROM Ligands
-                    WHERE 
-                        merging.Ligands.ligname = Ligands.ligname
-                    ) 
-                THEN (
-                    SELECT main.Ligands.ligand_id
-                    FROM main.Ligands
-                    WHERE 
-                        merging.Ligands.ligname = Ligands.ligname
-                    )
-                ELSE merging.Ligands.ligand_id + (SELECT MAX(ligand_id) FROM Ligands)
-            END AS new_ligand_id
-        FROM merging.Ligands;"""
-
-        # then inserting only those that aren't already in the table
-        insert_new_ligands = """INSERT INTO Ligands (
-        ligand_id,
-        ligname,
-        ligand_smile,
-        rdmol)
-        SELECT 
-            (SELECT merged_pk FROM PK_conversions WHERE original_pk = ligand_id and merge_id = ? AND table_name = 'Ligands') new_id,
-            ligname,
-            ligand_smile,
-            rdmol
-        FROM merging.Ligands WHERE new_id > (SELECT MAX(ligand_id) FROM Ligands);
-        """
-
-        # convert pose_id
-        convert_poseid_sql = """INSERT INTO PK_conversions (
-        merge_id,
-        table_name,
-        original_pk,
-        merged_pk) SELECT 
-        ?,
-        'Results', 
-        pose_id,
-        pose_id + (SELECT MAX(pose_id) FROM Results) 
-        FROM merging.Results;"""
-
-        # insert results with updated pose_ids
-        insert_Results = """INSERT INTO Results (
-            pose_id,
-            ligand_id,
-            receptor,
-            pose_rank,
-            run_number,
-            docking_score,
-            leff,
-            delta,
-            cluster_rmsd,
-            cluster_size,
-            reference_rmsd,
-            energies_inter,
-            energies_vdw,
-            energies_electro,
-            energies_flexlig,
-            energies_flexlr,
-            energies_intra,
-            energies_torsional,
-            unbound_energy,
-            num_interactions,
-            num_hb,
-            pose_coordinates,
-            flexible_res_coordinates) 
-        SELECT 
-            pose.merged_pk as pose_id,
-            ligand.merged_pk as ligand_id,
-            mr.receptor,
-            mr.pose_rank,
-            mr.run_number,
-            mr.docking_score,
-            mr.leff,
-            mr.delta,
-            mr.cluster_rmsd,
-            mr.cluster_size,
-            mr.reference_rmsd,
-            mr.energies_inter,
-            mr.energies_vdw,
-            mr.energies_electro,
-            mr.energies_flexlig,
-            mr.energies_flexlr,
-            mr.energies_intra,
-            mr.energies_torsional,
-            mr.unbound_energy,
-            mr.num_interactions,
-            mr.num_hb,
-            mr.pose_coordinates,
-            mr.flexible_res_coordinates
-        FROM merging.Results mr
-        LEFT JOIN (
-            SELECT original_pk, merged_pk 
-            FROM PK_conversions 
-            WHERE table_name = 'Results' 
-            AND merge_id = ?
-            ) pose 
-        ON pose.original_pk = mr.pose_id
-        LEFT JOIN (
-            SELECT original_pk, merged_pk 
-            FROM PK_conversions 
-            WHERE table_name = 'Ligands' 
-            AND merge_id = ?
-            ) ligand
-        ON (mr.ligand_id = ligand.original_pk);"""
-
-        try:
-            cur = self.conn.cursor()
-            # insert and get new ligand ids
-            cur.execute(
-                convert_ligand_ids_sql,
-                (merge_id,),
-            )
-            cur.execute(insert_new_ligands, (merge_id,))
-            # get new pose_ids
-            cur.execute(
-                convert_poseid_sql,
-                (merge_id,),
-            )
-            # insert results with new pose_ids and ligand_ids
-            cur.execute(
-                insert_Results,
-                (
-                    merge_id,
-                    merge_id,
-                ),
-            )
-        except Exception as e:
-            raise StorageError(
-                f"Error encountered while merging Ligands and Results tables: \n{str(e)}"
-            ) from e
-
-    def _merge_interaction_tables(self, merge_id: int):
-        """
-        Merges the interaction tables. Interaction definitions are unique and independent of the Results table, so we only
-        insert those that are new with updated PK, and assign existing interaction_ids to those already described in primary db
-
-        Args:
-            merge_id (int): merge session id
-
-        Raises:
-            Exception
-        """
-        convert_ii_sql = """INSERT INTO PK_conversions (
-        merge_id,
-        table_name,
-        original_pk,
-        merged_pk) SELECT 
-        ?,
-        'Interaction_indices', 
-        interaction_id,
-            CASE 
-                WHEN EXISTS (
-                    SELECT 1
-                    FROM Interaction_indices
-                    WHERE 
-                        merging.Interaction_indices.interaction_type = Interaction_indices.interaction_type
-                        AND merging.Interaction_indices.rec_chain = Interaction_indices.rec_chain
-                        AND merging.Interaction_indices.rec_resname = Interaction_indices.rec_resname
-                        AND merging.Interaction_indices.rec_resid = Interaction_indices.rec_resid
-                        AND merging.Interaction_indices.rec_atom = Interaction_indices.rec_atom
-                        AND merging.Interaction_indices.rec_atomid = Interaction_indices.rec_atomid
-                    ) 
-                THEN (
-                    SELECT main.Interaction_indices.interaction_id
-                    FROM main.Interaction_indices
-                    WHERE 
-                        merging.Interaction_indices.interaction_type = Interaction_indices.interaction_type
-                        AND merging.Interaction_indices.rec_chain = Interaction_indices.rec_chain
-                        AND merging.Interaction_indices.rec_resname = Interaction_indices.rec_resname
-                        AND merging.Interaction_indices.rec_resid = Interaction_indices.rec_resid
-                        AND merging.Interaction_indices.rec_atom = Interaction_indices.rec_atom
-                        AND merging.Interaction_indices.rec_atomid = Interaction_indices.rec_atomid
-                    )
-                ELSE merging.Interaction_indices.interaction_id + (SELECT COALESCE(MAX(interaction_id), 0) FROM Interaction_indices)
-            END AS new_interaction_id
-        FROM merging.Interaction_indices;"""
-
-        # then inserting only those that aren't already in the table
-        insert_interaction_indices = """INSERT INTO Interaction_indices (
-        interaction_id,
-        interaction_type,
-        rec_chain,
-        rec_resname,
-        rec_resid,
-        rec_atom,
-        rec_atomid)
-        SELECT 
-            (SELECT merged_pk FROM PK_conversions WHERE original_pk = interaction_id and merge_id = ? AND table_name = 'Interaction_indices') new_id,
-            interaction_type,
-            rec_chain,
-            rec_resname,
-            rec_resid,
-            rec_atom,
-            rec_atomid
-        FROM merging.Interaction_indices WHERE new_id > (SELECT COALESCE(MAX(interaction_id), 0) FROM Interaction_indices);
-        """
-
-        # Adding new data to Interactions table with (updated) pose_id and interaction_id
-        insert_interactions = """
-        INSERT INTO Interactions (
-        pose_id,
-        interaction_id
-        )    SELECT P.merged_pk as pose_id, II.merged_pk as interaction_id
-                FROM merging.Interactions I
-                LEFT JOIN (SELECT original_pk, merged_pk
-                FROM PK_conversions
-                WHERE table_name = 'Results' 
-                AND merge_id = ?) P ON (I.pose_id = P.original_pk)
-            LEFT JOIN (SELECT original_pk, merged_pk
-                FROM PK_conversions
-                WHERE table_name = 'Interaction_indices' 
-                AND merge_id = ?)  II ON (I.interaction_id = II.original_pk);"""
-
-        try:
-            cur = self.conn.cursor()
-            cur.execute(
-                convert_ii_sql,
-                (merge_id,),
-            )
-            cur.execute(insert_interaction_indices, (merge_id,))
-            cur.execute(
-                insert_interactions,
-                (
-                    merge_id,
-                    merge_id,
-                ),
-            )
-        except Exception as e:
-            raise MergeError(
-                f"Error during update and insertion of interactions: {e}"
-            ) from e
 
     def _sync_auto_increment_state(self):
         """Reset all sequences to current MAX values in their tables"""
@@ -1083,165 +605,11 @@ class StorageManagerSQLite(StorageManager):
             self.db_query("CREATE TEMP TABLE tmp_lignames (ligandname TEXT)")
             self.db_update("INSERT INTO tmp_lignames VALUES (?)", [(n,) for n in names])
 
-    def _crossref_bookmark_builder(self, ligand_list: list[str]) -> str:
-        """
-        creates formatted sql selecting all poses of the given ligands, for the crossreferencing bookmark
-
-        Args:
-            ligand_list (list[str]): list of ligand names to be considered
-
-        Returns:
-            str: formatted sql
-        """
-        ligand_sql_string = ", ".join("'" + l.replace("'", "''") + "'" for l in ligand_list)
-        return f"""
-            SELECT pose_id, ligand_id FROM Results
-            WHERE ligand_id IN (
-                SELECT ligand_id FROM Ligands
-                WHERE ligname IN ({ligand_sql_string})
-                )
-                """
 
     # endregion
 
     # region data
-
-    def fetch_summary_data(
-        self,
-        columns: list[str] = ["docking_score", "leff"],
-        percentiles: list[int] = [1, 10],
-    ) -> dict:
-        """Collect summary data for database:
-            Num Ligands
-            Num stored poses
-            Num unique interactions
-
-            min, max, percentiles for columns in columns
-
-        Args:
-            columns (list (str)): columns to be displayed and used in summary
-            percentiles (list(int)): percentiles to consider
-
-        Returns:
-            dict: of data summary
-        """
-        if self.db_empty():
-            raise StorageError("There is no data in the database.")
-
-        query = """
-        SELECT 
-            (SELECT COUNT(ligand_id) FROM Ligands) AS num_ligands,
-            (SELECT COUNT(pose_id) FROM Results) AS num_poses,
-            (SELECT COUNT(interaction_id) FROM Interaction_indices) AS num_unique_interactions,
-            (SELECT COUNT(*) 
-            FROM (SELECT interaction_id
-                    FROM Interaction_indices 
-                    GROUP BY interaction_type, rec_resid, rec_chain)
-            ) AS num_interacting_residues;"""
-        data = self.db_query(query).fetchone()
-        summary_data = {
-            "num_ligands": data[0],
-            "num_poses": data[1],
-            "num_unique_interactions": data[2],
-            "num_interacting_residues": data[3],
-        }
-
-        allowed_columns = self._fetch_table_column_names("Results")
-        for col in columns:
-            if col not in allowed_columns:
-                logger.warning(
-                    f"Requested column {col} not found in Results table and will not be used for the summary. Allowed columns: {allowed_columns}"
-                )
-                continue
-            data = self.db_query(
-                f"SELECT MIN({col}), MAX({col}) FROM Results"
-            ).fetchone()
-            summary_data[f"min_{col}"] = data[0]
-            summary_data[f"max_{col}"] = data[1]
-            for p in percentiles:
-                summary_data[f"{p}%_{col}"] = self._calc_percentile_cutoff(p, col)
-
-        return summary_data
-
-    def fetch_cluster_options(self, ligname: str) -> list[tuple]:
-        """Return available clustering groups as (cluster_id, cluster_window, name) tuples.
-
-        Args:
-            ligname (str): ligname for ligand to find similarity with
-
-        Returns:
-            list[tuple]: list of (cluster_id, cluster_window, name)
-        """
-        return self.db_query(
-            "SELECT cluster_id, cluster_window, name FROM Clusters;"
-        ).fetchall()
-
-    def fetch_clustered_similars(
-        self, ligname: str, cluster_id: int
-    ) -> tuple[list, str, str]:
-        """Given ligname and a chosen cluster_id, return similar ligands.
-
-        Args:
-            ligname (str): ligname for ligand to find similarity with
-            cluster_id (int): cluster to search within
-
-        Returns:
-            tuple[list, str, str]: (ligands, bookmark_name, cluster_name)
-
-        Raises:
-            DatabaseQueryError
-        """
-        # get group(s) that poses of that ligand belongs to, make set so unique groups only
-        groups = {
-            row[0]
-            for row in self.db_query(
-                """
-                SELECT cluster_group FROM pose_clusters
-                    WHERE cluster_id = ?
-                    AND pose_id IN (
-                        SELECT pose_id FROM Results
-                        WHERE ligand_id = (
-                            SELECT ligand_id FROM Ligands
-                                WHERE ligname = ?));
-                """,
-                (
-                    cluster_id,
-                    ligname,
-                ),
-            ).fetchall()
-        }
-        # group with those poses
-        input_params = [cluster_id, *groups]
-        placeholders = ",".join(["?"] * len(groups))
-        ligands = self.db_query(
-            f"""
-            SELECT L.ligname FROM Results AS R
-            JOIN Ligands AS L
-                ON R.ligand_id = L.ligand_id
-            WHERE R.pose_id IN (
-                SELECT pose_id FROM Pose_clusters
-                WHERE cluster_id = ?
-                AND cluster_group IN ({placeholders}))
-            GROUP BY L.ligname;
-            """,
-            input_params,
-        ).fetchall()
-
-        cluster_name = (
-            self.db_query(
-                "SELECT name FROM Clusters WHERE cluster_id = ?;", [cluster_id]
-            )
-            .fetchone()[0]
-            .replace(".", "p")
-        )
-
-        bookmark_name = f"similar_{ligname}_{cluster_name}"
-
-        return ligands, bookmark_name, cluster_name
-
-    def _calc_percentile_cutoff(self, percentile: float, column="docking_score"):
-        return super()._calc_percentile_cutoff(percentile, column)
-
+   
     @staticmethod
     def _serialize_pose_coordinates(coords):
         """SQLite has no array type, so pack the [x, y, z] floats into a float32 BLOB
@@ -1276,13 +644,21 @@ class StorageManagerSQLite(StorageManager):
         """
         self.conn.rollback()
 
-    def tables_in_db(self) -> list:
+    def tables_in_db(self, temp: bool = False) -> list:
         """
         Returns a list of all table names in the database
 
         Returns:
             list: list of table names
         """
+        if temp:
+            return [
+                name[0].lower()
+                for name in self.db_query(
+                    "SELECT name FROM sqlite_temp_master WHERE type='table';"
+                ).fetchall()
+            ]
+
         tables = [
             name[0].lower()
             for name in self.db_query(
@@ -1292,12 +668,6 @@ class StorageManagerSQLite(StorageManager):
         if "sqlite_sequence" in tables:
             tables.remove("sqlite_sequence")
         return tables
-
-    def _open_storage(self):
-        """Extend base _open_storage to ensure covering indices exist on existing databases."""
-        super()._open_storage()
-        # if self.tables_in_db():
-        #     self._create_indices()
 
     def clone(self, backup_name: str = None) -> str:
         """Creates a copy of the db
@@ -1318,7 +688,7 @@ class StorageManagerSQLite(StorageManager):
         return backup_name
 
     def _set_ringtail_db_schema_version(self, db_version: str = "3.0.0"):
-        """Stamp PRAGMA user_version. Only the intermediate steps of the v1/v2
+        """Legacy stamp PRAGMA user_version. Only the intermediate steps of the v1/v2
         upgrade chain still do this; ringtail_schema_version is authoritative.
         """
         self.conn.execute(f"PRAGMA user_version = {db_version.replace('.', '')}")
@@ -1353,9 +723,6 @@ class StorageManagerSQLite(StorageManager):
         Idempotent: a no-op if the column is already a BLOB. Processed in chunks so a
         multi-GB column never loads fully into memory. Run once per DB.
         """
-        # Detect by stored VALUE, not declared type: SQLite's BLOB columns have no
-        # affinity, so a v2->v3-migrated DB can have a BLOB-declared column that still
-        # holds JSON text. Only skip if the data is genuinely already packed bytes.
         sample = self.conn.execute(
             "SELECT pose_coordinates FROM Results WHERE pose_coordinates IS NOT NULL LIMIT 1"
         ).fetchone()
@@ -1363,9 +730,13 @@ class StorageManagerSQLite(StorageManager):
             logger.info("pose_coordinates is already a packed BLOB; nothing to do.")
             return
         logger.info("Converting pose_coordinates VARCHAR -> packed float32 BLOB ...")
-        self.conn.execute("ALTER TABLE Results ADD COLUMN pose_coordinates__native BLOB")
+        self.conn.execute(
+            "ALTER TABLE Results ADD COLUMN pose_coordinates__native BLOB"
+        )
         # snapshot ids first so we never read and write the same statement concurrently
-        pose_ids = [r[0] for r in self.conn.execute("SELECT pose_id FROM Results").fetchall()]
+        pose_ids = [
+            r[0] for r in self.conn.execute("SELECT pose_id FROM Results").fetchall()
+        ]
         for i in range(0, len(pose_ids), chunk_size):
             chunk = pose_ids[i : i + chunk_size]
             ph = ",".join("?" * len(chunk))
@@ -1375,13 +746,18 @@ class StorageManagerSQLite(StorageManager):
             ).fetchall()
             updates = [
                 (
-                    self._serialize_pose_coordinates(json.loads(txt)) if txt is not None else None,
+                    (
+                        self._serialize_pose_coordinates(json.loads(txt))
+                        if txt is not None
+                        else None
+                    ),
                     pid,
                 )
                 for pid, txt in rows
             ]
             self.conn.executemany(
-                "UPDATE Results SET pose_coordinates__native = ? WHERE pose_id = ?", updates
+                "UPDATE Results SET pose_coordinates__native = ? WHERE pose_id = ?",
+                updates,
             )
         self.conn.execute("ALTER TABLE Results DROP COLUMN pose_coordinates")
         self.conn.execute(
@@ -1512,7 +888,9 @@ class StorageManagerSQLite(StorageManager):
             # drop old bitvector table
             cur.execute("""DROP TABLE IF EXISTS Interaction_bitvectors;""")
             # only Interactions is indexable yet, the 3.0.0 step indexes the rest
-            for sql in build_create_indices(INTERACTIONS_SCHEMA.name, INTERACTIONS_SCHEMA):
+            for sql in build_create_indices(
+                INTERACTIONS_SCHEMA.name, INTERACTIONS_SCHEMA
+            ):
                 cur.execute(sql)
             self._set_ringtail_db_schema_version("2.0.0")  # set explicit version
             self.conn.commit()
@@ -1534,8 +912,6 @@ class StorageManagerSQLite(StorageManager):
         - removes the use of views for storing filtered data, instead adds a Filtered_poses table to store all passing poses
         - keeps bookmark table but gives each bookmark an id which is used in the Filtered_poses table
         - removes some of the rarely used indices and adds a few others for minimizing db file size
-        #TODO
-            - receptor column?
         Raises:
             StorageError
         """
@@ -1561,7 +937,7 @@ class StorageManagerSQLite(StorageManager):
         # create a temp connection function
         def _smiles_to_rdbin(
             smiles: str,
-            h_parents: list[Union[str, int]],
+            h_parents: list[str | int],
             coordinates: list,
             index_map: list[str],
             ligname: str,
@@ -1824,7 +1200,7 @@ class StorageManagerSQLite(StorageManager):
 
     def _drop_views(self, db_alias: str = None):
         """
-        Will drop views and clear bookmark table
+        Legacy method for schema  =< 2. Will drop views and clear bookmark table
 
         Args:
             db_alias (str, optional): if needing to drop views from a connected, aliased database. Defaults to None.
@@ -1903,48 +1279,6 @@ class StorageManagerSQLite(StorageManager):
         if vacuum:
             self._vacuum()
 
-    def table_length(self, table: str, distinct_column: str = None) -> int:
-        """
-        Get length of table or bookmark
-
-        Args:
-            table (str): name of table or bookmark
-            distinct_column (str, optional): count distinct values of this Results
-                column instead of counting rows, e.g. "ligand_id" for how many
-                ligands the poses belong to. Counted through Results, so it works
-                for bookmarks, the status tables and Candidates alike — all of
-                which store nothing but pose_id. Defaults to None.
-
-        Returns:
-            int: number of poses in table/bookmark, or of distinct values
-        """
-        if self._is_table(table):
-            pose_ids = f"SELECT pose_id FROM {table}"
-            rows = f"SELECT COUNT(*) FROM {table};"
-            params = ()
-        elif self.is_bookmark(table) or self._is_candidates_table(table):
-            pose_ids = self._get_scope_poses_query(table)
-            rows = f"SELECT COUNT(*) FROM ({pose_ids});"
-            params = ()
-        else:
-            logger.error(f"Table -{table}- does not exist in the database.")
-            return None
-
-        if distinct_column is None:
-            query = rows
-        else:
-            # Whitelisted against the schema: the name goes into the SQL text
-            if distinct_column not in RESULTS_SCHEMA.columns:
-                raise StorageError(
-                    f"{distinct_column} is not a Results column, cannot count it."
-                )
-            query = (
-                f"SELECT COUNT(DISTINCT R.{distinct_column}) FROM Results R "
-                f"WHERE R.pose_id IN ({pose_ids});"
-            )
-
-        return self.db_query(query, params).fetchone()[0]
-
     def _vacuum(self):
         """SQLite vacuum rebuilds the database file, repacking it into a minimal amount of disk space
 
@@ -1983,7 +1317,7 @@ class StorageManagerSQLite(StorageManager):
             logger.info(f"Attached database {new_db} aliased as {new_db_alias}.")
             return new_db_alias
 
-    def _check_attached(self) -> list[tuple]:
+    def check_attached(self) -> list[tuple]:
         """
         Check what databases are attached
 
@@ -2058,7 +1392,7 @@ class StorageManagerSQLite(StorageManager):
 
     # region GUI specific API
 
-    def pose_row_in_table(self, table: str, pose_id: int) -> Union[None, int]:
+    def pose_row_in_table(self, table: str, pose_id: int) -> int |None:
         """
         Find the row id of a pose in a given table, for a bookmark its pose_id (Filtered_poses has no rowid)
 
@@ -2067,7 +1401,7 @@ class StorageManagerSQLite(StorageManager):
             pose_id (int)
 
         Returns:
-            Union[None, int]: rowid if any
+            int | None: rowid if any
         """
         query = self.QueryBuilder()
         if self.is_bookmark(table):
@@ -2086,50 +1420,7 @@ class StorageManagerSQLite(StorageManager):
         else:
             return None
 
-    def get_starting_rowid(self, table: str) -> int:
-        """
-        Lowest row id of a table, for a bookmark its lowest pose_id (Filtered_poses has no rowid)
 
-        Args:
-            table (str): table or bookmark name
 
-        Returns:
-            int: first row id belonging to that selection
-        """
-        query = self.QueryBuilder()
-
-        if self._is_table(table):
-            query.SELECT("MIN(rowid)").FROM(table)
-        elif self.is_bookmark(table):
-            # bookmarks are paged by pose_id
-            query.SELECT("MIN(pose_id)").FROM("Filtered_poses").WHERE(
-                "filter_id = (SELECT filter_id FROM Filters WHERE name = ?)", table
-            )
-        elif self._is_candidates_table(table):
-            query.SELECT("MIN(rowid)").FROM("Results").WHERE(f"pose_id IN {CANDIDATES_SUBQ}")
-        else:
-            logger.error(f"Table -{table}- does not exist in the database.")
-            return None
-        return self.db_query(*query.build()).fetchone()[0]
-
-    def set_pose_comment(self, pose_id: int, comment: str) -> None:
-        self.ensure_gui_tables()
-        if comment:
-            self.db_query(
-                "INSERT INTO Pose_comments (pose_id, comment) VALUES (?, ?)"
-                " ON CONFLICT(pose_id) DO UPDATE SET comment = excluded.comment",
-                (pose_id, comment),
-            )
-        else:
-            self.db_query("DELETE FROM Pose_comments WHERE pose_id = ?", (pose_id,))
-        self.conn.commit()
-
-    def get_pose_comment(self, pose_id: int) -> "str | None":
-        if not self._is_table("Pose_comments"):
-            return None
-        row = self.db_query(
-            "SELECT comment FROM Pose_comments WHERE pose_id = ?", (pose_id,)
-        ).fetchone()
-        return row[0] if row else None
 
     # endregion

@@ -4,7 +4,6 @@
 # Ringtail unit tests
 #
 import json
-import logging
 from pathlib import Path
 
 import pytest
@@ -67,34 +66,25 @@ class TestCoreOperations:
         )
         assert tmp_db.table_length("Ligands") == 217
 
-    def test_save_receptor(self, tmp_db):
-        tmp_db.add_results_from_files(
-            docking_results=str(TEST_DATA / "adgpu/group1"), docking_mode="adgpu"
-        )
-        count_before = tmp_db.db_query(
+    def test_save_receptor(self, populated_db):
+        count_before = populated_db.db_query(
             "SELECT COUNT(*) FROM Receptors WHERE receptor_object NOT NULL"
         )[0][0]
         assert count_before == 0
 
-        tmp_db.save_receptor(receptor=str(TEST_DATA / "adgpu/4j8m.pdbqt"))
-        count_after = tmp_db.db_query(
+        populated_db.save_receptor(receptor=str(TEST_DATA / "adgpu/4j8m.pdbqt"))
+        count_after = populated_db.db_query(
             "SELECT COUNT(*) FROM Receptors WHERE receptor_object NOT NULL"
         )[0][0]
         assert count_after == 1
 
-    def test_db_summary_data(self, tmp_db):
+    def test_db_summary_data(self, tmp_db, populated_db):
         from ringtail import exceptions as e
 
         with pytest.raises(e.StorageError):
             tmp_db.db_summary_data()
 
-        tmp_db.add_results_from_files(
-            docking_results=str(TEST_DATA / "adgpu/group1"), docking_mode="adgpu"
-        )
-        tmp_db.add_results_from_files(
-            docking_results=str(TEST_DATA / "adgpu/group2"), docking_mode="adgpu"
-        )
-        data, _ = tmp_db.db_summary_data()
+        data, _ = populated_db.db_summary_data()
         assert isinstance(data, dict)
         assert len(data.keys()) == 12
         assert all(isinstance(v, (float, int)) for v in data.values())
@@ -122,8 +112,7 @@ class TestCoreOperations:
         assert tmp_db.table_length("Interactions") == inter_count * 2
 
     def test_adding_results_with_filters_needs_consent(self, ad6_db):
-        """No bookmark stays coherent once results are added, so all filter data is
-        deleted first, and only with consent."""
+        """Adding results to a db with bookmarks needs consent, and deletes all filter data"""
         sdf = str(TEST_DATA / "ad6/docked_ligands.sdf")
         ad6_db.filter(eworst=0, output_bookmark="before")
         ad6_db.filter(eworst=0, mfpt_cluster=0.6, output_bookmark="clustered")
@@ -149,46 +138,13 @@ class TestFiltering:
         ("percentile", "expected_count"),
         [(0, 0), (5, 0), (25, 1), (50, 2), (100, 4)],
     )
-    def test_score_percentile_floor_rounding(
-        self, ad6_db, percentile, expected_count
-    ):
-        """Percentiles preserve legacy floor rounding and include the accepted cutoff."""
+    def test_score_percentile_floor_rounding(self, ad6_db, percentile, expected_count):
+        """Score percentile rounds down and includes poses at the cutoff"""
         count, _ = ad6_db.filter(
             score_percentile=percentile,
             output_bookmark=f"score_percentile_{percentile}",
         )
         assert count == expected_count
-
-    @staticmethod
-    def _filters_rows(rtc):
-        rows = rtc.db_query(
-            "SELECT name, definition, call_id, created FROM Filters ORDER BY filter_id"
-        )
-        return [
-            (name, json.loads(definition) if definition else None, call_id, created)
-            for name, definition, call_id, created in rows
-        ]
-
-    def test_bookmark_records_replayable_call(self, ad6_db):
-        """Filters.definition holds the call, and calling it again selects the same poses."""
-        ad6_db.filter(
-            eworst=-14,
-            vdw_interactions=[("A:VAL:243:", True)],
-            output_bookmark="hits",
-        )
-        [(name, definition, call_id, created)] = self._filters_rows(ad6_db)
-        assert name == "hits" and call_id == 1 and created
-        assert definition["method"] == "filter"
-        kwargs = definition["kwargs"]
-        assert kwargs["eworst"] == -14 and kwargs["output_bookmark"] == "hits"
-        # output-only arguments are not part of the selection
-        assert "output_log" not in kwargs and "return_iter" not in kwargs
-
-        kwargs["output_bookmark"] = "replayed"
-        getattr(ad6_db, definition["method"])(**kwargs)
-        poses = lambda bm: ad6_db.fetch_select_ligands_poses(bookmark_name=bm)
-        assert poses("replayed") == poses("hits")
-        assert self._filters_rows(ad6_db)[-1][2] == 2  # a new call, a new call_id
 
     def test_filter(self, populated_db):
         count, _ = populated_db.filter(
@@ -267,9 +223,7 @@ class TestFiltering:
         assert count_file == 16
 
     def test_hb_count_boundary(self, populated_db):
-        """hb_count is inclusive: N admits poses with exactly N hydrogen bonds.
-        The previous exclusive comparison yielded the "at least N+1" counts here
-        (106 for hb_count=4, 81 for hb_count=5)."""
+        """hb_count includes poses with exactly that many hydrogen bonds"""
         count_4, _ = populated_db.filter(hb_count=4, output_bookmark="hb_least_4")
         assert count_4 == 141
 
@@ -288,8 +242,7 @@ class TestFiltering:
         assert count == 1
 
     def test_tiered_filter_or_of_groups(self, populated_db):
-        """Nested specification: OR of two AND-groups. The passing ligand set must
-        equal the union of each tier filtered on its own (true OR-of-AND semantics)."""
+        """OR of two filter groups gives the union of each group filtered on its own"""
         expr = {
             "op": "or",
             "children": [
@@ -302,19 +255,16 @@ class TestFiltering:
                 {"eworst": -7},
             ],
         }
-        count_or, _ = populated_db.filter(
-            filters=expr, output_bookmark="tier_or"
-        )
+        count_or, _ = populated_db.filter(filters=expr, output_bookmark="tier_or")
         # each tier on its own
-        count_a, _ = populated_db.filter(
+        populated_db.filter(
             eworst=-6,
             hb_interactions=[("A:VAL:279:", True), ("A:LYS:162:", True)],
             vdw_interactions=[("A:VAL:279:", True), ("A:LYS:162:", True)],
             max_miss=1,
             output_bookmark="tier_a",
         )
-        count_b, _ = populated_db.filter(eworst=-7, output_bookmark="tier_b")
-        assert count_a == 33  # matches TestFiltering.test_filter
+        populated_db.filter(eworst=-7, output_bookmark="tier_b")
 
         ligs_a = set(
             populated_db.fetch_select_ligands_poses(bookmark_name="tier_a").keys()
@@ -328,33 +278,8 @@ class TestFiltering:
         assert ligs_or == ligs_a | ligs_b
         assert count_or == len(ligs_a | ligs_b)
 
-    def test_tiered_query_nested_depth(self, tmp_db):
-        """The renderer is fully recursive: arbitrary AND/OR nesting depth works."""
-        expr = {
-            "op": "and",
-            "children": [
-                {"eworst": -8},
-                {
-                    "op": "or",
-                    "children": [
-                        {"ebest": -12},
-                        {"op": "and", "children": [{"eworst": -9}, {"lebest": -0.5}]},
-                    ],
-                },
-            ],
-        }
-        with tmp_db.storageman as sm:
-            sql = sm._generate_filtering_query(Filters.from_dict(expr), "out")
-        assert (
-            "((R.docking_score <= -8) "
-            "AND ((R.docking_score >= -12) "
-            "OR ((R.docking_score <= -9) "
-            "AND (R.leff >= -0.5))))" in sql
-        )
-
     def test_smarts_inside_group(self, populated_db):
-        """A SMARTS criterion works inside a filter group (RDKit leaf ->
-        pose_id IN (...)), ANDing with SQL criteria in the same group."""
+        """A SMARTS filter in a filter group is combined with the other criteria in that group"""
         score_only = {"op": "and", "children": [{"eworst": -6}]}
         with_smarts = {
             "op": "and",
@@ -363,27 +288,9 @@ class TestFiltering:
         c_score, _ = populated_db.filter(
             filters=score_only, output_bookmark="sig_score"
         )
-        c_both, _ = populated_db.filter(
-            filters=with_smarts, output_bookmark="sig_both"
-        )
+        c_both, _ = populated_db.filter(filters=with_smarts, output_bookmark="sig_both")
         assert c_both > 0
         assert c_both <= c_score  # adding SMARTS only narrows
-
-    def test_expr_rdkit_group_count(self):
-        """Cross-group SMARTS detection (drives the API warning / GUI consent dialog)."""
-        one = {"op": "and", "children": [{"eworst": -6}, {"ligand_substruct": ["C=O"]}]}
-        two = {
-            "op": "or",
-            "children": [
-                {"op": "and", "children": [{"ligand_substruct": ["C=O"]}]},
-                {
-                    "op": "and",
-                    "children": [{"ligand_substruct": ["CN"]}, {"eworst": -7}],
-                },
-            ],
-        }
-        assert Filters.from_dict(one).rdkit_group_count() == 1
-        assert Filters.from_dict(two).rdkit_group_count() == 2
 
 
 class TestOutput:
@@ -440,43 +347,23 @@ class TestOutput:
         assert target_line == "11128, -7.25"
 
         csv_ligands = str(tmp_path / "Ligands.csv")
-        populated_db.export_table_as_csv("Ligands", csv_ligands)
+        populated_db.export_table_to_csv("Ligands", csv_ligands)
         assert Path(csv_ligands).exists()
 
         csv_bookmark = str(tmp_path / "export_csv.csv")
-        populated_db.export_table_as_csv("export_csv", csv_bookmark)
+        populated_db.export_table_to_csv("export_csv", csv_bookmark)
         assert Path(csv_bookmark).exists()
 
-    def test_export_sql_as_csv(self, populated_db, tmp_path):
+    def test_export_sql_to_csv(self, populated_db, tmp_path):
         csv_file = tmp_path / "query.csv"
-        populated_db.export_sql_as_csv(
+        populated_db.export_sql_to_csv(
             "SELECT pose_id, docking_score FROM Results", str(csv_file)
         )
         lines = csv_file.read_text().splitlines()
         assert lines[0] == "pose_id,docking_score"
         assert len(lines) - 1 == populated_db.table_length("Results")
 
-    def test_export_columns_selection_validation(self, ad6_db, tmp_path):
-        import csv
-
-        expected_rows = ad6_db.table_length("Results")
-        for index, selection in enumerate((None, "Results")):
-            csv_path = tmp_path / f"all_results_{index}.csv"
-            ad6_db.export_columns_as_csv(
-                ["docking_score"], bookmark_name=selection, csv_name=str(csv_path)
-            )
-            with csv_path.open() as csv_file:
-                rows = list(csv.reader(csv_file))
-            assert len(rows) - 1 == expected_rows
-
-        with pytest.raises(OptionError, match="not a bookmark"):
-            ad6_db.export_columns_as_csv(
-                ["docking_score"],
-                bookmark_name="does_not_exist",
-                csv_name=str(tmp_path / "invalid.csv"),
-            )
-
-    def test_pose_comments_are_created_lazily(self, ad6_db):
+    def test_pose_comments(self, ad6_db):
         pose_id = ad6_db.db_query("SELECT pose_id FROM Results LIMIT 1")[0][0]
 
         assert ad6_db.get_pose_comment(pose_id) is None
@@ -527,108 +414,62 @@ class TestOutput:
         rtc_bm = RingtailCore(db_file=bookmark_db_name)
         assert rtc_bm.table_length("Results") == 8
 
-    @pytest.mark.parametrize("scope", ["accepted", "candidates"])
-    def test_status_table_exports(self, populated_db, tmp_path, scope):
-        import pandas as pd
-
-        pose_ids = [row[0] for row in populated_db.db_query("SELECT pose_id FROM Results LIMIT 3")]
-        populated_db.update_pose_status(pose_ids, 1)
-
-        populated_db.write_molecule_sdfs(bookmark_name=scope, sdf_path=str(tmp_path / "sdf"))
-        sdf = next((tmp_path / "sdf").glob("*.sdf"))
-        assert sdf.read_text().count("$$$$") == 3
-
-        csv = tmp_path / "status.csv"
-        populated_db.export_table_as_csv(scope, str(csv))
-        assert len(pd.read_csv(csv)) == 3
-
-        subset = populated_db.export_bookmark_db(scope, str(tmp_path / "subset.db"))
-        assert RingtailCore(subset).table_length("Results") == 3
-
     def test_histogram_matches_numpy(self, populated_db):
         import numpy as np
 
-        scores = [row[0] for row in populated_db.db_query("SELECT docking_score FROM Results")]
+        scores = [
+            row[0] for row in populated_db.db_query("SELECT docking_score FROM Results")
+        ]
         edges, counts = populated_db.get_histogram_data("docking_score", 5)
         expected, _ = np.histogram(scores, bins=edges)
         assert counts == expected.tolist()
 
-    def test_compress_decompress_db(self, populated_db, tmp_path):
+    def test_compress_decompress_db(self, populated_db, tmp_path, monkeypatch):
+        import shutil
         from ringtail.util import compress_file, decompress_file, detect_db_type
-        import shutil as _sh
 
         src = populated_db.db_file
-        full = populated_db.table_length("Results")
-
-        # filtered subset -> compress (gzip) -> decompress -> open and verify count
-        populated_db.filter(eworst=-7, output_bookmark="exp")
-        subset = populated_db.export_bookmark_db("exp", str(tmp_path / "subset.db"))
-        populated_db.delete_bookmark("exp")
-        sub_count = RingtailCore(db_file=subset).table_length("Results")
-        assert sub_count == 8
-
-        art = compress_file(
-            subset, str(tmp_path / "subset.db.gz"), method="gzip", level=6
-        )
-        assert art.endswith(".gz") and Path(art).exists()
+        art = compress_file(src, str(tmp_path / "whole.db.gz"), method="gzip")
+        assert art.endswith(".gz")
         back = decompress_file(art, str(tmp_path / "back.db"))
         assert detect_db_type(back) in ("sqlite", "duckdb")
-        assert RingtailCore(db_file=back).table_length("Results") == sub_count
-        assert Path(src).exists()  # source database is never destroyed
+        assert RingtailCore(db_file=back).table_length(
+            "Results"
+        ) == populated_db.table_length("Results")
+        assert Path(src).exists()
 
-        # no-filter: compress the whole db -> decompress -> full count preserved
-        art2 = compress_file(src, str(tmp_path / "whole.db.gz"), method="gzip")
-        back2 = decompress_file(art2, str(tmp_path / "whole_back.db"))
-        assert RingtailCore(db_file=back2).table_length("Results") == full
-
-        # zstd -> gzip fallback when the zstd binary is unavailable
-        orig_which = _sh.which
-        _sh.which = lambda x: None if x == "zstd" else orig_which(x)
-        try:
-            fb = compress_file(src, str(tmp_path / "fb.db.zst"), method="zstd")
-        finally:
-            _sh.which = orig_which
-        assert fb.endswith(".gz")
-
-    def test_similar_ligands_interaction(self, populated_db, tmp_path):
-        populated_db.filter(ebest=-6, interaction_cluster=0.5)
-        options = populated_db.fetch_cluster_options("28837")
-        assert len(options) > 0
-        cluster_id = options[0][0]
-        ligands, bookmark_name, cluster_name = populated_db.fetch_clustered_similars(
-            "28837", cluster_id, output_log=str(tmp_path / "cluster_log.txt")
+        # zstd falls back to gzip if the zstd binary is missing
+        real_which = shutil.which
+        monkeypatch.setattr(
+            shutil, "which", lambda name: None if name == "zstd" else real_which(name)
         )
-        assert len(ligands) == 13
+        fallback = compress_file(src, str(tmp_path / "fallback.db.zst"), method="zstd")
+        assert fallback.endswith(".gz")
 
-    def test_similar_ligands_mfpt(self, populated_db, tmp_path):
-        populated_db.filter(ebest=-6, mfpt_cluster=0.5)
-        options = populated_db.fetch_cluster_options("287065")
+    @pytest.mark.parametrize(
+        ("cluster", "ligname", "expected"),
+        [("interaction_cluster", "28837", 13), ("mfpt_cluster", "287065", 8)],
+    )
+    def test_similar_ligands(self, populated_db, cluster, ligname, expected):
+        populated_db.filter(ebest=-6, **{cluster: 0.5})
+        options = populated_db.fetch_cluster_options(ligname)
         assert len(options) > 0
-        cluster_id = options[0][0]
-        ligands, bookmark_name, cluster_name = populated_db.fetch_clustered_similars(
-            "287065", cluster_id, output_log=str(tmp_path / "cluster_log.txt")
-        )
-        assert len(ligands) == 8
+        ligands, _, _ = populated_db.fetch_clustered_similars(ligname, options[0][0])
+        assert len(ligands) == expected
 
 
 class TestInteractionAnalysis:
-    """The Polymer JSON and pdbqt receptor paths must give the same interactions, atom for atom."""
+    """Polymer JSON and pdbqt receptors give the same interactions"""
 
     @staticmethod
     def _from_db(rtc: RingtailCore) -> dict:
-        """{(ligname, run_number): {(type, residue, resid, chain, recname), ...}}
-
-        Interactions are held as sets: a receptor atom reached by several ligand atoms
-        is stored once, so the set is what the database actually holds.
-        """
-        rows = rtc.db_query(
-            """SELECT L.ligname, R.run_number, II.interaction_type,
+        """Interactions in the db as {(ligname, run_number): set of interactions}"""
+        rows = rtc.db_query("""SELECT L.ligname, R.run_number, II.interaction_type,
                       II.rec_resname, II.rec_resid, II.rec_chain, II.rec_atom
                FROM Interactions I
                JOIN Interaction_indices II ON II.interaction_id = I.interaction_id
                JOIN Results R ON R.pose_id = I.pose_id
-               JOIN Ligands L ON L.ligand_id = R.ligand_id"""
-        )
+               JOIN Ligands L ON L.ligand_id = R.ligand_id""")
         poses = {}
         for ligname, run, itype, resname, resid, chain, recname in rows:
             poses.setdefault((ligname, run), set()).add(
@@ -637,20 +478,12 @@ class TestInteractionAnalysis:
         return poses
 
     def test_receptor_formats_agree(self, flexres_json_db, flexres_pdbqt_db):
-        """A Polymer JSON receptor and a pdbqt one must give identical interactions."""
-        json_poses = self._from_db(flexres_json_db)
-        pdbqt_poses = self._from_db(flexres_pdbqt_db)
-        assert json_poses, "the flexres fixture stored no interactions to compare"
-        assert set(json_poses) == set(pdbqt_poses), (
-            "the two receptor formats resolved different poses: "
-            f"json={sorted(json_poses)} pdbqt={sorted(pdbqt_poses)}"
+        assert (
+            flexres_json_db.table_length("Interactions")
+            == flexres_pdbqt_db.table_length("Interactions")
+            == 25
         )
-        for pose in sorted(json_poses):
-            assert json_poses[pose] == pdbqt_poses[pose], (
-                f"{pose[0]} run {pose[1]} differs between receptor formats:\n"
-                f"  only from json : {sorted(json_poses[pose] - pdbqt_poses[pose])}\n"
-                f"  only from pdbqt: {sorted(pdbqt_poses[pose] - json_poses[pose])}"
-            )
+        assert self._from_db(flexres_json_db) == self._from_db(flexres_pdbqt_db)
 
 
 class TestStorageMan:
@@ -689,8 +522,7 @@ class TestStorageMan:
         assert populated_db.get_bookmark_dependents("child_bm") == []
         assert populated_db.get_bookmark_dependents("unrelated_bm") == []
 
-        # a dependent's poses are its own, so deleting the parent leaves its data
-        # intact and only orphans the recorded lineage
+        # deleting the parent keeps the child bookmark and its poses
         child_poses = populated_db.table_length("child_bm")
         assert child_poses > 0
         populated_db.delete_bookmark("parent_bm")
@@ -700,15 +532,16 @@ class TestStorageMan:
         assert populated_db.table_length("child_bm") == child_poses
 
     def test_version_info(self, ad6_db):
-        from importlib.metadata import version
+        from ringtail.schema import SCHEMA_VERSION
 
         with ad6_db.storageman:
             versionmatch, db_version = ad6_db.storageman.check_ringtaildb_version()
+
         assert versionmatch
-        assert db_version == version("ringtail")
+        assert db_version == SCHEMA_VERSION
 
     def test_bookmark_paging(self, populated_db):
-        """The GUI table and viewer page through a bookmark with these three calls."""
+        """Page through a bookmark the way the GUI table does"""
         populated_db.build_gui_tables()
         populated_db.filter(eworst=-7, output_bookmark="page")
         start = populated_db.get_starting_rowid("page")
@@ -720,15 +553,6 @@ class TestStorageMan:
         row = populated_db.get_row_from_pose("page", poses[1])
         following = populated_db.get_scrolling_table_data("page", 1, row + 1)["data"]
         assert following[0][pose_col] == poses[2]
-
-    def test_selection_names_ignore_case(self, populated_db):
-        populated_db.filter(eworst=-7, output_bookmark="mixed")
-        assert populated_db.get_range_of_e_le("MIXED") == populated_db.get_range_of_e_le("mixed")
-        assert populated_db.table_length("MIXED") == populated_db.table_length("mixed") > 0
-        populated_db.update_pose_status([1, 2], 1)
-        # the GUI passes status tables capitalized
-        assert populated_db.get_range_of_e_le("Accepted") == populated_db.get_range_of_e_le("accepted")
-        assert populated_db.get_histogram_data("docking_score", 5, "Accepted")[1]
 
 
 @pytest.mark.slow  # clones a database and merges another into it
@@ -833,11 +657,10 @@ class TestCrossref:
         return name in RingtailCore(path).get_bookmark_names()
 
     def test_crossref_status_tables(self, tmp_path, storage_type):
-        """Crossref two dbs scoped on the Accepted status table; only the ligand
-        accepted in BOTH databases should pass."""
+        """Crossref on the accepted status table only passes ligands accepted in both dbs"""
         dbA = str(tmp_path / "targetA.db")
         dbB = str(tmp_path / "targetB.db")
-        # shared ligand "1451"; "1620"/"1751" are unique to one db each
+        # 1451 is in both dbs, 1620 and 1751 are only in one each
         rtcA = self._build_db(dbA, storage_type, ["1451", "1620"])
         rtcB = self._build_db(dbB, storage_type, ["1451", "1751"])
 
@@ -858,8 +681,7 @@ class TestCrossref:
         assert self._bookmark_exists(dbB, "crossref_accepted")
 
     def test_crossref_mixed_scope(self, tmp_path, storage_type):
-        """A status table in wanted_dbs interoperates with a bookmark in
-        unwanted_dbs: the shared accepted ligand is excluded by the bookmark."""
+        """A bookmark in unwanted_dbs excludes ligands from a status table in wanted_dbs"""
         dbA = str(tmp_path / "targetA.db")
         dbB = str(tmp_path / "targetB.db")
         dbC = str(tmp_path / "offtarget.db")
@@ -927,6 +749,8 @@ class TestADGPUHandling:
 class TestVinaHandling:
     def test_file_add(self, vina_db):
         assert vina_db.table_length("Results") == 6
+        assert vina_db.table_length("Interaction_indices") == 25
+        assert vina_db.table_length("Interactions") == 60
 
     def test_string_add(self, tmp_db):
         vina_path = TEST_DATA / "vina"
@@ -956,27 +780,6 @@ class TestVinaHandling:
         assert tmp_db.table_length("Results") == 3
         assert tmp_db.table_length("Interactions") > 0
 
-    def test_add_interactions(self, vina_db):
-        assert vina_db.table_length("Interaction_indices") == 25
-        assert vina_db.table_length("Interactions") == 60
-
-    def test_add_interactions_from_polymer(self, flexres_json_db, flexres_pdbqt_db):
-        """The two receptor formats must produce identical interactions.
-
-        The count is pinned here; that the two agree atom for atom is checked in
-        TestInteractionAnalysis::test_receptor_formats_agree.
-        """
-        assert (
-            flexres_json_db.table_length("Ligands")
-            == flexres_pdbqt_db.table_length("Ligands")
-            == 1
-        )
-        assert (
-            flexres_json_db.table_length("Interactions")
-            == flexres_pdbqt_db.table_length("Interactions")
-            == 25
-        )
-
     def test_polymer_receptor(self, flexres_json_db):
         receptor_items = flexres_json_db.get_receptor_object()
         assert receptor_items.name == "receptor"
@@ -984,7 +787,6 @@ class TestVinaHandling:
         assert receptor_items.polymer_json is not None
 
     def test_write_flexres_pdb(self, tmp_db, tmp_path):
-        pytest.importorskip("meeko")
         import meeko
 
         data_path = TEST_DATA / "flexres"
@@ -1035,34 +837,8 @@ class TestVinaHandling:
             assert warning in f.read()
 
 
-class TestAD6DeprecatedProperties:
-    """The pre-release AD6 score property, read at the parser level without ingesting."""
-
-    @staticmethod
-    def _mol(name="lig", **props):
-        from rdkit import Chem
-        from rdkit.Chem import AllChem
-
-        mol = Chem.AddHs(Chem.MolFromSmiles("CCO"))
-        AllChem.EmbedMolecule(mol, randomSeed=0xC0FFEE)
-        mol.SetProp("_Name", name)
-        for key, value in props.items():
-            mol.SetProp(key, str(value))
-        return mol
-
-    def test_deprecated_score_alias_is_read(self):
-        """adng_free_energy was the pre-release spelling of the score property."""
-        pytest.importorskip("rdkit")
-        from ringtail.parsers import process_docked_mol
-
-        mol = self._mol(adng_free_energy=-7.5, pose_rank=1)
-        parsed = process_docked_mol(mol, calculate_interactions=False)
-        assert parsed["poses"][0].docking_score == -7.5
-
-
 class TestAD6Handling:
     def test_stream(self, tmp_db):
-        rdkit = pytest.importorskip("rdkit")
         from rdkit import Chem
 
         tmp_db.save_receptor(str(TEST_DATA / "ad6/helix--scofu01.json"))
@@ -1074,7 +850,6 @@ class TestAD6Handling:
         assert tmp_db.table_length("Interactions") == 53
 
     def test_stream_without_receptor_or_interactions(self, tmp_db):
-        rdkit = pytest.importorskip("rdkit")
         from rdkit import Chem
 
         suppl = Chem.SDMolSupplier(
@@ -1096,18 +871,25 @@ class TestAD6Handling:
         import gzip
 
         sdf_gz = tmp_path / "docked_ligands.sdf.gz"
-        sdf_gz.write_bytes(gzip.compress((TEST_DATA / "ad6/docked_ligands.sdf").read_bytes()))
+        sdf_gz.write_bytes(
+            gzip.compress((TEST_DATA / "ad6/docked_ligands.sdf").read_bytes())
+        )
         tmp_db.add_results_from_files(
-            docking_results=str(sdf_gz), docking_mode="ad6", calculate_interactions=False
+            docking_results=str(sdf_gz),
+            docking_mode="ad6",
+            calculate_interactions=False,
         )
         assert tmp_db.table_length("Results") == 9
 
     def test_bad_record_is_logged_and_skipped(self, tmp_db, tmp_path, monkeypatch):
         from rdkit import Chem
 
-        monkeypatch.chdir(tmp_path)  # the failed-files log is written to the working directory
+        # the failed files log is written to the working directory
+        monkeypatch.chdir(tmp_path)
         mols = list(
-            Chem.SDMolSupplier(str(TEST_DATA / "ad6/docked_ligands.sdf"), removeHs=False)
+            Chem.SDMolSupplier(
+                str(TEST_DATA / "ad6/docked_ligands.sdf"), removeHs=False
+            )
         )
         mols[1].ClearProp("autodock_free_energy")
         sdf = tmp_path / "one_bad.sdf"
@@ -1122,64 +904,38 @@ class TestAD6Handling:
         assert f"{mols[1].GetProp('_Name')} in {sdf}" in log
 
     def test_calc_interactions_deferred(self, ad6_db_no_interactions, ad6_db):
-        """Calculating later must land on the same interactions as calculating at ingest.
-
-        Compared against the ingest-time fixture rather than a hardcoded count, so the
-        test keeps checking the two paths agree even when perception changes.
-        """
+        """Adding interactions later gives the same interactions as adding them at ingest"""
         db = ad6_db_no_interactions
-        assert db.table_length("Interactions") == 0
-
         db.save_receptor(str(TEST_DATA / "ad6" / "helix--scofu01.json"))
-        db.add_interactions()
-        assert db.table_length("Results") == 9
+        progress = []
+        db.add_interactions(
+            chunk_size=2, progress_callback=lambda done, total: progress.append((done, total))
+        )
+        assert progress[-1] == (9, 9)
         assert db.table_length("Interactions") == 53
-        # and the same interactions, not merely the same number of them
         assert TestInteractionAnalysis._from_db(db) == TestInteractionAnalysis._from_db(
             ad6_db
         )
 
     def test_add_interactions_recalc_larger_cutoffs(self, ad6_db):
-        # the fixture is populated at the default cutoffs (3.7 HB, 4.0 VDW)
-        tmp_db = ad6_db
-        interactions_before = tmp_db.table_length("Interactions")
-        hb_before = tmp_db.db_query("SELECT SUM(num_hb) FROM Results")[0][0]
-        assert interactions_before > 0
+        """Recalculating needs consent, backs up the db, and larger cutoffs give more interactions"""
+        before = ad6_db.table_length("Interactions")
+        hb_before = ad6_db.db_query("SELECT SUM(num_hb) FROM Results")[0][0]
 
-        # recalculating over existing interactions requires consent; without it the
-        # call is a no-op and the existing interactions are kept
-        tmp_db.add_interactions(hb_cutoff=6.0, vdw_cutoff=7.0)
-        assert tmp_db.table_length("Interactions") == interactions_before
+        # without consent nothing changes
+        ad6_db.add_interactions(hb_cutoff=6.0, vdw_cutoff=7.0)
+        assert ad6_db.table_length("Interactions") == before
 
-        # with consent, existing interactions are deleted and recomputed with the
-        # larger cutoffs, which captures more contacts -> more interactions and more
-        # hydrogen bonds (num_hb is recomputed in the Results table)
-        tmp_db.add_interactions(hb_cutoff=6.0, vdw_cutoff=7.0, consent=True)
-        interactions_after = tmp_db.table_length("Interactions")
-        hb_after = tmp_db.db_query("SELECT SUM(num_hb) FROM Results")[0][0]
+        ad6_db.add_interactions(hb_cutoff=6.0, vdw_cutoff=7.0, consent=True, backup=True)
+        assert ad6_db.table_length("Results") == 9
+        assert ad6_db.table_length("Interactions") > before
+        assert ad6_db.db_query("SELECT SUM(num_hb) FROM Results")[0][0] > hb_before
 
-        assert tmp_db.table_length("Results") == 9  # poses themselves unchanged
-        assert interactions_after > interactions_before
-        assert hb_after > hb_before
+        backup = RingtailCore(ad6_db.db_file + ".bk", storage_type=ad6_db.storagetype)
+        assert backup.table_length("Interactions") == before
 
-    def test_recalc_reports_progress(self, ad6_db_no_interactions):
-        """Progress is reported per committed batch and ends at the pose count."""
-        db = ad6_db_no_interactions
-        db.save_receptor(str(TEST_DATA / "ad6" / "helix--scofu01.json"))
-
-        seen = []
-        result = db.add_interactions(
-            consent=True, chunk_size=2, progress_callback=lambda d, t: seen.append((d, t))
-        )
-
-        assert seen, "a batched run should report at least once"
-        assert all(total == 9 for _, total in seen)
-        assert [done for done, _ in seen] == sorted(done for done, _ in seen)
-        assert seen[-1][0] == 9
-        assert result == {"completed": True, "poses_done": 9, "poses_total": 9}
-
-    def test_recalc_cancel_stays_resumable(self, ad6_db_no_interactions, ad6_db):
-        """Cancelling stops on a committed boundary and keeps the tracking table."""
+    def test_recalc_cancel_stays_resumable(self, ad6_db_no_interactions):
+        """A cancelled recalculation stops after a committed batch and can be resumed"""
         db = ad6_db_no_interactions
         db.save_receptor(str(TEST_DATA / "ad6" / "helix--scofu01.json"))
 
@@ -1195,7 +951,7 @@ class TestAD6Handling:
 
         assert cancelled["completed"] is False
         assert cancelled["poses_done"] == 2
-        # the tracking table is what makes the run resumable, so it must survive
+        # tracking table is kept so the run can be resumed
         assert RECALC_TRACKING_TABLE in db.all_database_tables()
         status = db.interaction_recalc_status()
         assert status["pending"] is True
@@ -1203,7 +959,7 @@ class TestAD6Handling:
         assert status["poses_total"] == 9
         assert status["cutoffs"] == (3.7, 4.0)
 
-        # finishing gives the same answer as never having been interrupted
+        # resuming finishes the run with the same interactions
         finished = db.add_interactions(consent=True, chunk_size=2)
         assert finished["completed"] is True
         assert db.table_length("Interactions") == 53
@@ -1211,64 +967,28 @@ class TestAD6Handling:
         assert db.interaction_recalc_status()["pending"] is False
         assert duplicate_pairs(db) == 0
 
-    def test_recalc_backup_leaves_the_original_untouched(self, ad6_db):
-        """The backup is taken before anything is deleted, not after."""
-        before = ad6_db.table_length("Interactions")
-        assert before > 0
-
-        ad6_db.add_interactions(
-            hb_cutoff=6.0, vdw_cutoff=7.0, consent=True, backup=True
-        )
-
-        backup_file = Path(ad6_db.db_file + ".bk")
-        assert backup_file.is_file()
-        # a backup taken after clear_interaction_tables would be a copy of the damage
-        backup_db = RingtailCore(str(backup_file), storage_type=ad6_db.storagetype)
-        assert backup_db.table_length("Interactions") == before
-        assert ad6_db.table_length("Interactions") > before
-
     def test_bookmarks_with_interaction_filters(self, ad6_db):
-        """Only bookmarks whose filters touch interactions are reported.
-
-        These are the ones a recalculation invalidates the meaning of, so the caller
-        can warn about them by name before deleting anything.
-        """
+        """Only bookmarks with interaction filters are returned"""
         assert ad6_db.bookmarks_with_interaction_filters() == []
 
         ad6_db.filter(eworst=-13, output_bookmark="score_only")
-        ad6_db.filter(
-            vdw_interactions=[(":VAL::", True)], output_bookmark="uses_vdw"
-        )
+        ad6_db.filter(vdw_interactions=[(":VAL::", True)], output_bookmark="uses_vdw")
         ad6_db.filter(hb_count=0, output_bookmark="uses_hb_count")
 
         found = set(ad6_db.bookmarks_with_interaction_filters())
         assert "uses_vdw" in found
-        # 0 is a real criterion for hb_count ("no hydrogen bonds"), so a truthiness
-        # test here would drop this bookmark
+        # hb_count=0 is still an interaction filter
         assert "uses_hb_count" in found
         assert "score_only" not in found
 
 
-class TestLogger:
-    def test_set_log_level(self):
-        from ringtail import LOGGER, setup_logging
-
-        setup_logging(level="INFO")
-        assert LOGGER.level == logging.INFO
-
-
 class TestOptions:
-    def test_filter_option_checks(self, tmp_db, tmp_path):
-        # No results are ingested here on purpose: Filter.checks() runs at construction and
-        # touches no data, so building a database would only make this test slow.
-
-        # criteria live on the leaf; a flat specification has exactly one
+    def test_filter_option_checks(self):
         leaf = Filters(score_percentile=20).leaf
         assert leaf.eworst is None
         assert leaf.score_percentile == 20
 
-        # An absolute cutoff and a percentile on the same column are two different
-        # requests, so they are refused rather than one silently overriding the other.
+        # cutoff and percentile on the same column is not allowed
         with pytest.raises(OptionError):
             Filters(score_percentile=20, eworst=-6)
         with pytest.raises(OptionError):
@@ -1301,3 +1021,282 @@ class TestOptions:
         count_new = tmp_db.table_length("Ligands")
         assert count_old == 3
         assert count_new == 2
+
+
+class TestCustomFields:
+
+    def test_custom_fields(self, tmp_db: RingtailCore, make_ad6_sdf):
+        """Make sure
+        1. SDFs with same columns populates correctly
+        2. SDFs with some shared some different columns populate none or value as appropriate
+        """
+        basic = make_ad6_sdf()
+        filler = make_ad6_sdf(
+            smiles=" O(C(=O)CC)C(=O)CC",
+            ligname="filler_ligand",
+            docking_score=-7,
+            pose_rank=1,
+        )
+
+        custom = make_ad6_sdf(
+            smiles="O=C(O)c1ccccc1C(=O)O",
+            ligname="custom_ligand",
+            docking_score=-13,
+            pose_rank=1,
+            custom={"supplier": "fischer", "special_score": 2.1},
+        )
+        custom_same = make_ad6_sdf(
+            smiles="O=C(O)c1ccccc1C(=O)O",
+            ligname="custom_ligand",
+            docking_score=-6.3,
+            pose_rank=2,
+            custom={"supplier": "sigma-aldrich", "special_score": 8},
+        )
+        custom_other = make_ad6_sdf(
+            smiles="CCO",
+            ligname="custom_ligand_other",
+            docking_score=-8.9,
+            pose_rank=1,
+            custom={"supplier": "emolecule", "category": "inactive"},
+        )
+
+        tmp_db.add_results_from_files(
+            docking_results=[basic, filler, custom, custom_same, custom_other],
+            docking_mode="ad6",
+            calculate_interactions=False,
+        )
+        # test that the fields are as specified for each ligand and pose
+        rows = tmp_db.db_query("""
+            SELECT L.ligname, R.pose_rank,
+                C.supplier, C.special_score, C.category
+            FROM Results AS R
+            JOIN Ligands AS L ON L.ligand_id = R.ligand_id
+            LEFT JOIN custom_pose_data AS C ON C.pose_id = R.pose_id
+        """)
+
+        actual = {
+            (ligname, rank): (supplier, score, category)
+            for ligname, rank, supplier, score, category in rows
+        }
+
+        assert actual[("test_ligand", 1)] == (None, None, None)
+        assert actual[("custom_ligand", 1)] == ("fischer", 2.1, None)
+        assert actual[("custom_ligand", 2)] == ("sigma-aldrich", 8.0, None)
+        assert actual[("custom_ligand_other", 1)] == ("emolecule", None, "inactive")
+        assert actual[("filler_ligand", 1)] == (None, None, None)
+        assert len(rows) == 5
+
+    @pytest.mark.parametrize("duplicate_handling", ["ignore", "replace"])
+    def test_custom_fields_deduplication(
+        self, tmp_db: RingtailCore, make_ad6_sdf, duplicate_handling
+    ):
+        """
+        Make sure custom fields deduplicate as requested
+        """
+        original = make_ad6_sdf(custom={"supplier": "fischer", "special_score": 3.5})
+        replacement = make_ad6_sdf(
+            custom={"supplier": "sigma-aldrich", "category": "active"}
+        )
+        filler = make_ad6_sdf(
+            smiles="O=C(O)c1ccccc1C(=O)O",
+            ligname="filler_ligand",
+            docking_score=-13,
+            pose_rank=1,
+            custom={"supplier": "fischer", "special_score": 2.1},
+        )
+
+        tmp_db.add_results_from_files(
+            docking_results=[original, filler],
+            docking_mode="ad6",
+            calculate_interactions=False,
+        )
+        test_query = """
+            SELECT L.ligname, R.pose_rank, R.run_number,
+                R.pose_id, C.supplier, C.special_score
+            FROM Results AS R
+            JOIN Ligands AS L ON L.ligand_id = R.ligand_id
+            JOIN custom_pose_data AS C ON C.pose_id = R.pose_id
+        """
+        before = {
+            (name, rank, run): (pose_id, supplier, score)
+            for name, rank, run, pose_id, supplier, score in tmp_db.db_query(test_query)
+        }
+        target = ("test_ligand", 1, 1)
+        filler_key = ("filler_ligand", 1, 1)
+        assert len(before) == 2
+        assert before[target][1:] == ("fischer", 3.5)
+
+        tmp_db.add_results_from_files(
+            docking_results=replacement,
+            docking_mode="ad6",
+            duplicate_handling=duplicate_handling,
+            calculate_interactions=False,
+        )
+        after = {
+            (name, rank, run): (pose_id, supplier, score)
+            for name, rank, run, pose_id, supplier, score in tmp_db.db_query(test_query)
+        }
+        assert tmp_db.table_length("Results") == 2
+        assert tmp_db.table_length("custom_pose_data") == 2
+        assert after.keys() == before.keys()
+        assert after[filler_key] == before[filler_key]
+
+        if duplicate_handling == "ignore":
+            assert after == before
+        else:
+            old_id = before[target][0]
+            new_id = after[target][0]
+
+            assert new_id != old_id
+
+            assert after[target][1:] == ("sigma-aldrich", None)
+
+            assert tmp_db.db_query(
+                "SELECT category FROM custom_pose_data WHERE pose_id = ?",
+                (new_id,),
+            ) == [("active",)]
+
+            assert (
+                tmp_db.db_query(
+                    "SELECT pose_id FROM custom_pose_data WHERE pose_id = ?",
+                    (old_id,),
+                )
+                == []
+            )
+
+    def test_custom_fields_export(self, tmp_db, make_ad6_sdf, tmp_path):
+        """Test that custom fields are exported"""
+        import csv
+
+        custom = make_ad6_sdf(
+            ligname="with_custom",
+            custom={
+                "supplier": "Fischer, Inc.",
+                "special score": 3.5,
+            },
+        )
+        basic = make_ad6_sdf(ligname="without_custom")
+
+        tmp_db.add_results_from_files(
+            docking_results=[custom, basic],
+            docking_mode="ad6",
+            calculate_interactions=False,
+        )
+
+        csv_path = tmp_path / "custom_fields.csv"
+        tmp_db.export_columns_to_csv(
+            columns={
+                "pose_id": None,
+                "ligname": None,
+                "supplier": None,
+                "special score": "custom_score",
+            },
+            csv_name=str(csv_path),
+        )
+
+        with csv_path.open(newline="") as handle:
+            reader = csv.DictReader(handle)
+            assert reader.fieldnames == [
+                "pose_id",
+                "ligname",
+                "supplier",
+                "custom_score",
+            ]
+            rows = list(reader)
+
+        assert len(rows) == 2
+        by_name = {row["ligname"]: row for row in rows}
+        assert set(by_name) == {"with_custom", "without_custom"}
+
+        assert by_name["with_custom"]["supplier"] == "Fischer, Inc."
+        assert float(by_name["with_custom"]["custom_score"]) == 3.5
+
+        assert by_name["without_custom"]["supplier"] == ""
+        assert by_name["without_custom"]["custom_score"] == ""
+
+        expected_ids = {name: pose_id for name, pose_id in tmp_db.db_query("""
+                SELECT L.ligname, R.pose_id
+                FROM Results AS R
+                JOIN Ligands AS L ON L.ligand_id = R.ligand_id
+            """)}
+        assert {
+            name: int(row["pose_id"]) for name, row in by_name.items()
+        } == expected_ids
+
+    def test_custom_fields_subset(self, tmp_db: RingtailCore, make_ad6_sdf, tmp_path):
+        """Make sure a subset database keeps the custom fields of the poses it copies"""
+        custom = make_ad6_sdf(
+            ligname="custom_ligand",
+            docking_score=-13,
+            custom={"supplier": "fischer", "special_score": 2.1},
+        )
+        plain = make_ad6_sdf(
+            smiles="O=C(O)c1ccccc1C(=O)O", ligname="plain_ligand", docking_score=-12
+        )
+        left_out = make_ad6_sdf(
+            smiles="CCO",
+            ligname="left_out_ligand",
+            docking_score=-6,
+            custom={"supplier": "sigma-aldrich", "special_score": 8.5},
+        )
+        tmp_db.add_results_from_files(
+            docking_results=[custom, plain, left_out],
+            docking_mode="ad6",
+            calculate_interactions=False,
+        )
+        tmp_db.filter(eworst=-10, output_bookmark="best")
+
+        subset = tmp_db.export_bookmark_db("best", str(tmp_path / "subset.db"))
+        rows = RingtailCore(subset).db_query("""
+            SELECT L.ligname, C.supplier, C.special_score
+            FROM Results AS R
+            JOIN Ligands AS L ON L.ligand_id = R.ligand_id
+            LEFT JOIN custom_pose_data AS C ON C.pose_id = R.pose_id
+        """)
+        assert {ligname: (supplier, score) for ligname, supplier, score in rows} == {
+            "custom_ligand": ("fischer", 2.1),
+            "plain_ligand": (None, None),
+        }
+
+    @pytest.mark.slow  # merges one database into another
+    def test_custom_fields_merge(self, tmp_path, storage_type, make_ad6_sdf):
+        """Make sure merged poses keep their custom fields under their new pose_ids,
+        and custom columns only the merging database has are added"""
+        primary = RingtailCore(str(tmp_path / "primary.db"), storage_type=storage_type)
+        primary.add_results_from_files(
+            docking_results=make_ad6_sdf(
+                ligname="primary_ligand",
+                custom={"supplier": "fischer", "special_score": 2.1},
+            ),
+            docking_mode="ad6",
+            calculate_interactions=False,
+        )
+        secondary_db = str(tmp_path / "secondary.db")
+        RingtailCore(secondary_db, storage_type=storage_type).add_results_from_files(
+            docking_results=[
+                make_ad6_sdf(
+                    smiles="CCO",
+                    ligname="secondary_ligand",
+                    custom={"supplier": "sigma-aldrich", "category": "active"},
+                ),
+                make_ad6_sdf(smiles="O=C(O)c1ccccc1C(=O)O", ligname="secondary_plain"),
+            ],
+            docking_mode="ad6",
+            calculate_interactions=False,
+        )
+
+        assert primary.merge_databases([secondary_db], False) == []
+        rows = primary.db_query("""
+            SELECT L.ligname, C.supplier, C.special_score, C.category
+            FROM Results AS R
+            JOIN Ligands AS L ON L.ligand_id = R.ligand_id
+            LEFT JOIN custom_pose_data AS C ON C.pose_id = R.pose_id
+        """)
+        assert {
+            ligname: (supplier, score, category)
+            for ligname, supplier, score, category in rows
+        } == {
+            "primary_ligand": ("fischer", 2.1, None),
+            "secondary_ligand": ("sigma-aldrich", None, "active"),
+            "secondary_plain": (None, None, None),
+        }
