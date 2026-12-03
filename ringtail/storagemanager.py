@@ -2141,12 +2141,12 @@ class StorageManager(ABC):
             query.JOIN("custom_pose_data", "CT", "pose_id", "Results", kind="LEFT")
 
         ordered_columns = [
-            "rdmol", "ligname", "pose_id", "pose_rank", "docking_score", "leff",
+            "rdmol", "ligname", "pose_rank", "docking_score", "leff",
             *custom_columns,
             "comment", "cluster_size", "cluster_rmsd", "num_hb", "receptor",
             "run_number", "delta", "num_interactions", "unbound_energy",
             "reference_RMSD", "energies_inter", "energies_vdw", "energies_electro",
-            "energies_flexlig", "energies_flexlr", "energies_intra", "energies_torsional",
+            "energies_flexlig", "energies_flexlr", "energies_intra", "energies_torsional","pose_id", 
         ]
         selected_columns = set()
         for column in ordered_columns:
