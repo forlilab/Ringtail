@@ -191,8 +191,8 @@ class RingtailCore:
             store_all_poses (bool): store all ligand poses, takes precedence over max_poses
             max_poses (int): how many top-ranked poses to save per ligand
             calculate_interactions (bool): whether Ringtail calculates and stores interactions for AD6 and vina results
-            interaction_tolerance (float): RMSD (ångström) within which the interactions of a cluster's poses are added to its top pose (AD-GPU)
-            interaction_cutoffs (list): ångström distance cutoffs for hydrogen bond and van der Waals interactions
+            interaction_tolerance (float): RMSD (Ångström) within which the interactions of a cluster's poses are added to its top pose (AD-GPU)
+            interaction_cutoffs (list): Ångström distance cutoffs for hydrogen bond and van der Waals interactions
             max_proc (int): max number of computer processors to use for file reading
             finalize (bool, optional): whether to finalize database creation and write indices, or wait, for example when you write to the db in batches
             consent (bool, optional): if the database has bookmarks or filters, delete them all (and any clusterings) so results can be added. Defaults to False, which raises OptionError in that case.
@@ -347,7 +347,7 @@ class RingtailCore:
             store_all_poses (bool): store all poses regardless of max_poses
             max_poses (int): maximum number of poses to store per ligand
             calculate_interactions (bool): whether to calculate and store interactions
-            interaction_cutoffs (list): [hb_cutoff, vdw_cutoff] in ångströms
+            interaction_cutoffs (list): [hb_cutoff, vdw_cutoff] in Ångströms
             receptor_string (str): receptor PDBQT or polymer JSON string; fetched from DB if omitted
             chunk_size (int): number of ligands to buffer before flushing to DB
             finalize (bool): create the database indices after writing
@@ -401,7 +401,7 @@ class RingtailCore:
             mols (Chem.Mol | Iterable[Chem.Mol]): docked molecule(s) with pose properties
             docking_mode (str): must be "ad6"
             calculate_interactions (bool): whether to calculate and store interactions
-            interaction_cutoffs (list): [hb_cutoff, vdw_cutoff] in ångströms
+            interaction_cutoffs (list): [hb_cutoff, vdw_cutoff] in Ångströms
             receptor_string (str): receptor PDBQT or polymer JSON string; fetched from DB if omitted
             chunk_size (int): number of ligands to buffer before flushing to DB
             duplicate_handling (str): how to handle duplicate Results rows
