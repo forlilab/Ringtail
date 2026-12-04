@@ -1704,6 +1704,11 @@ class RingtailCore:
         return grouped
 
     @_wrap_exceptions
+    def get_numeric_columns(self)-> list[str]:
+        with self.storageman as sm:
+            return list(sm._get_numeric_columns())
+
+    @_wrap_exceptions
     def set_pose_comment(self, pose_id: int, comment: str) -> None:
         """
         Write pose user comment
