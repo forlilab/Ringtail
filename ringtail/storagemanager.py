@@ -33,6 +33,7 @@ from .ringtailoptions import statuses
 from .exceptions import (
     StorageError,
     OptionError,
+    MissingColumnError,
     VersionError,
     MergeError,
     DatabaseQueryError,
@@ -1772,6 +1773,8 @@ class StorageManager(ABC):
         Returns:
             tuple[list[float], list[int]]: num_bins + 1 bin edges and num_bins counts, both empty if there are no values
         """
+        if column.lower() not in self.get_queryable_columns():
+            raise MissingColumnError(column)
         values, fields = self._numeric_column_query([column], table)
         if not fields:
             raise OptionError(
@@ -2053,12 +2056,10 @@ class StorageManager(ABC):
             else:
                 data_cols.append(col)
 
-        sources = {}
-        for col in data_cols:
-            source = column_to_table.get(col.lower())
-            if source is None:
-                raise OptionError(f"Column '{col}' not found in any queryable table.")
-            sources[col] = source
+        missing = [col for col in data_cols if col.lower() not in column_to_table]
+        if missing:
+            raise MissingColumnError(missing)
+        sources = {col: column_to_table[col.lower()] for col in data_cols}
 
         query, fields = self._prepare_column_query(sources, table)
         query.SELECT(*fields.values())
@@ -2077,8 +2078,161 @@ class StorageManager(ABC):
 
         return self.get_query_data_as_dicts(query.build()[0])
 
+    def _sortable_pose_metadata(self) -> dict:
+        scalar_types = NUMERIC_SQL_TYPES | {"VARCHAR", "TEXT", "CHAR"}
+        return {
+            name: info for name, info in self.get_column_metadata().items()
+            if info["table"].lower() in {"results", "ligands", "custom_pose_data"}
+            and info["sql_type"].upper() in scalar_types
+        }
+
+    def get_sortable_pose_columns(self) -> list[str]:
+        """Use the same type rules for header hints and query validation."""
+        return sorted({"status", "comment", *self._sortable_pose_metadata()})
+
+    def _pose_sort_query(self, table: str, column: str) -> tuple[str, list]:
+        """Build a selection query containing only pose_id and sort_value."""
+        metadata = self._sortable_pose_metadata()
+        if column in {"status", "comment"}:
+            sources = {}
+        else:
+            info = metadata.get(column)
+            if info is None:
+                raise OptionError(f"Column '{column}' cannot be sorted.")
+            sources = {column: info["table"]}
+
+        query, fields = self._prepare_column_query(sources, table)
+        query.SELECT("Results.pose_id")
+        if column == "status":
+            query.SELECT_STATUS()
+            sql, params = query.build()
+            return (
+                "SELECT pose_id, CASE status "
+                "WHEN 'accepted' THEN 1 WHEN 'maybe' THEN 2 "
+                "WHEN 'rejected' THEN 3 ELSE 0 END AS sort_value "
+                f"FROM ({sql}) AS pose_statuses",
+                params,
+            )
+
+        if column == "comment":
+            query.JOIN("Pose_comments", "Pc", "pose_id", kind="LEFT")
+            field = "LOWER(NULLIF(Pc.comment, ''))"
+        else:
+            field = fields[column]
+            if metadata[column]["sql_type"].upper() in {"VARCHAR", "TEXT", "CHAR"}:
+                field = f"LOWER(NULLIF({field}, ''))"
+        query.SELECT(f"{field} AS sort_value")
+        return query.build()
+
+    @staticmethod
+    def _pose_cursor_condition(value, pose_id: int, descending: bool, reverse: bool,
+                               inclusive: bool = False) -> tuple[str, list]:
+        """Seek by (sort_value, pose_id), keeping missing values last.
+
+        pose_id always breaks ties ascending in display order. Backward queries
+        invert both comparisons and SQL ordering, then reverse the returned page.
+        """
+        id_op = "<" if reverse else ">"
+        if inclusive:
+            id_op += "="
+        tie = f"pose_id {id_op} ?"
+        if value is None:
+            condition = f"(sort_value IS NULL AND {tie})"
+            if reverse:
+                condition = f"(sort_value IS NOT NULL OR {condition})"
+            return condition, [pose_id]
+
+        value_op = "<" if descending != reverse else ">"
+        condition = (
+            f"(sort_value {value_op} ? "
+            f"OR (sort_value = ? AND {tie}))"
+        )
+        if not reverse:
+            condition = f"({condition} OR sort_value IS NULL)"
+        return condition, [value, value, pose_id]
+
+    def fetch_sorted_pose_page(
+        self, table: str, sort_column: str, *, length: int = 100,
+        descending: bool = False, cursor: dict | None = None,
+        reverse: bool = False, anchor_pose_id: int | None = None,
+    ) -> dict:
+        """Sort lightweight keys in SQL, then hydrate only the requested page.
+
+        Numeric values sort numerically, text case-insensitively, and NULL/empty
+        text last in both directions. Status uses the GUI's numeric status order.
+        Ties use pose_id ascending. No OFFSET or complete ID list is needed.
+        """
+        if not isinstance(length, int) or isinstance(length, bool) or not 1 <= length <= 500:
+            raise OptionError("Page length must be between 1 and 500.")
+        if cursor is not None and anchor_pose_id is not None:
+            raise OptionError("Use either cursor or anchor_pose_id, not both.")
+        table, sort_column = table.lower(), sort_column.lower()
+        scope = {"table": table, "column": sort_column, "descending": descending}
+        source_sql, source_params = self._pose_sort_query(table, sort_column)
+
+        if anchor_pose_id is not None:
+            anchor = self.db_query(
+                f"SELECT pose_id, sort_value FROM ({source_sql}) AS pose_keys "
+                "WHERE pose_id = ?",
+                [*source_params, anchor_pose_id],
+            ).fetchone()
+            if anchor is None:
+                raise OptionError(f"Pose {anchor_pose_id} is not in '{table}'.")
+            cursor = {**scope, "pose_id": anchor[0], "value": anchor[1]}
+
+        sql = f"SELECT pose_id, sort_value FROM ({source_sql}) AS pose_keys"
+        params = list(source_params)
+        if cursor is not None:
+            if (
+                not isinstance(cursor, dict)
+                or any(cursor.get(key) != value for key, value in scope.items())
+                or not isinstance(cursor.get("pose_id"), int)
+                or "value" not in cursor
+                or (cursor["value"] is not None
+                    and not isinstance(cursor["value"], (str, int, float)))
+            ):
+                raise OptionError("Cursor does not match this table and sort order.")
+            condition, cursor_params = self._pose_cursor_condition(
+                cursor["value"], cursor["pose_id"], descending, reverse,
+                inclusive=anchor_pose_id is not None,
+            )
+            sql += f" WHERE {condition}"
+            params.extend(cursor_params)
+
+        value_direction = "DESC" if descending != reverse else "ASC"
+        id_direction = "DESC" if reverse else "ASC"
+        null_position = "FIRST" if reverse else "LAST"
+        sql += (
+            f" ORDER BY sort_value {value_direction} NULLS {null_position}, "
+            f"pose_id {id_direction} LIMIT ?"
+        )
+        params.append(length + 1)
+        keys = self.db_query(sql, params).fetchall()
+        has_more = len(keys) > length
+        keys = keys[:length]
+        if reverse:
+            keys.reverse()
+
+        # Full rows include structure blobs, so fetch them only after limiting keys.
+        page = self.fetch_pose_page(
+            table, length, pose_ids=[pose_id for pose_id, value in keys]
+        )
+        pid_col = [header.lower() for header in page["headers"]].index("pose_id")
+        rows_by_id = {row[pid_col]: row for row in page["data"]}
+        keys = [(pid, value) for pid, value in keys if pid in rows_by_id]
+        page["data"] = [rows_by_id[pid] for pid, value in keys]
+        page["first_cursor"] = (
+            {**scope, "pose_id": keys[0][0], "value": keys[0][1]} if keys else None
+        )
+        page["last_cursor"] = (
+            {**scope, "pose_id": keys[-1][0], "value": keys[-1][1]} if keys else None
+        )
+        page["has_more"] = has_more
+        return page
+
     def fetch_pose_page(
-        self, table: str, length: int, starting_rowid: int = 0, reverse=False
+        self, table: str, length: int, starting_rowid: int = 0, reverse=False,
+        *, pose_ids: list[int] | None = None,
     ) -> dict[list[str], list]:
         """
         Gets a page of poses with status, comments, and a paging key.
@@ -2089,6 +2243,8 @@ class StorageManager(ABC):
             length (int): maximum number of rows to return
             starting_rowid (int): paging key to start from, inclusive
             reverse (bool): whether to get rows in descending order
+            pose_ids (list[int] | None): fetch these IDs instead of a rowid range;
+                the result remains in rowid order. Used to hydrate sorted pages.
 
         Returns:
             dict: headers and data, with the paging key last in each row
@@ -2161,9 +2317,14 @@ class StorageManager(ABC):
                 query.SELECT(f"{source}.{self._safe_quoting(column)}")
 
         query.SELECT(rowid)
-        query.WHERE(
-            f"{rowid} {where_operator} ?", starting_rowid
-        ).ORDER_BY(rowid).LIMIT(length).DESC(reverse)
+        if pose_ids is None:
+            query.WHERE(f"{rowid} {where_operator} ?", starting_rowid)
+        elif pose_ids:
+            placeholders = ",".join("?" for _ in pose_ids)
+            query.WHERE(f"R.pose_id IN ({placeholders})", *pose_ids)
+        else:
+            query.WHERE("1 = 0")
+        query.ORDER_BY(rowid).LIMIT(length).DESC(reverse)
 
         cursor = self.db_query(*query.build())
         headers = [desc[0] for desc in cursor.description]

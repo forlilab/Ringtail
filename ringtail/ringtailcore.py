@@ -1752,6 +1752,35 @@ class RingtailCore:
             return sm.pose_row_in_table(table, pose_id)
 
     @_wrap_exceptions
+    def get_sortable_pose_columns(self) -> list[str]:
+        """List sortable built-in and custom pose columns for table headers."""
+        with self.storageman as sm:
+            return sm.get_sortable_pose_columns()
+
+    @_wrap_exceptions
+    def get_sorted_table_data(
+        self, table: str, sort_column: str, *, length: int = 100,
+        descending: bool = False, cursor: dict | None = None,
+        reverse: bool = False, anchor_pose_id: int | None = None,
+    ) -> dict:
+        """Fetch a bounded page in column order without a full pose-ID index.
+
+        cursor is an opaque dictionary returned as first_cursor or last_cursor.
+        reverse=True fetches the preceding page, still returned in display order.
+        anchor_pose_id starts a page at that pose, inclusive, instead of a cursor.
+        Cursors belong to one table, sort column and direction. Refresh after
+        changes to selection membership or sort values; this is live pagination,
+        not a database snapshot. The returned has_more flag is for the requested
+        traversal direction. Page length must be between 1 and 500.
+        """
+        with self.storageman as sm:
+            return sm.fetch_sorted_pose_page(
+                table.lower(), sort_column.lower(), length=length,
+                descending=descending, cursor=cursor, reverse=reverse,
+                anchor_pose_id=anchor_pose_id,
+            )
+
+    @_wrap_exceptions
     def get_scrolling_table_data(
         self, table: str, length: int = 100, starting_row_id: int = None, reverse=False
     ) -> dict[list[str], list]:

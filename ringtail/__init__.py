@@ -23,7 +23,7 @@ from .ringtailoptions import (
 from .storagemanager import StorageManager
 from .querybuilder import QueryBuilder
 from .types import LigandMol, PoseMol
-from .exceptions import OptionError, RingtailError
+from .exceptions import MissingColumnError, OptionError, RingtailError
 from ._version import __version__
 
 __all__ = [
@@ -39,6 +39,7 @@ __all__ = [
     "CLOptionParser",
     "StorageManager",
     "OptionError",
+    "MissingColumnError",
     "RingtailError",
     "QueryBuilder",
     "RECALC_TRACKING_TABLE",

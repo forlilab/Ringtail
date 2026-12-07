@@ -41,6 +41,18 @@ class OptionError(RingtailError):
     pass
 
 
+class MissingColumnError(OptionError):
+    """Requested columns are absent from the current database's queryable schema."""
+
+    def __init__(self, columns):
+        if isinstance(columns, str):
+            columns = [columns]
+        self.columns = tuple(dict.fromkeys(columns))
+        names = ", ".join(repr(column) for column in self.columns)
+        label = "Column" if len(self.columns) == 1 else "Columns"
+        super().__init__(f"{label} {names} not found in any queryable table.")
+
+
 class FileParsingError(RingtailError):
     pass
 
