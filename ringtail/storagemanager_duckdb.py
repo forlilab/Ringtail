@@ -65,7 +65,7 @@ class StorageManagerDuckDB(StorageManager):
 
     # region Methods for creating and inserting into tables the database
 
-    def _insert_ligands(self, ligands: list):
+    def insert_ligands(self, ligands: list):
         """
         Writes a list of ligands to the Ligands table by first writing
         to a pandas dataframe, which is then registered in the database

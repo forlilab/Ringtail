@@ -381,10 +381,39 @@ class RingtailCore:
         )
 
     @_wrap_exceptions
+    def add_ligands(
+        self,
+        ligands: Iterable[tuple[str, str, Chem.Mol]] | tuple[str, str, Chem.Mol],
+        chunk_size: int = RingtailDefaults.chunk_size,
+    ):
+        """Register ligands without docking results
+
+        Args:
+            ligands: one (name, SMILES, RDKit Mol) row or an iterable of rows
+            chunk_size: number of ligands to commit at once.
+        """
+        if isinstance(ligands, (list, tuple)) and ligands and isinstance(ligands[0], str):
+            ligands = [ligands]
+
+        ligands = iter(ligands)
+        with self.storageman as sm:
+            sm.check_storage_ready(self._run_mode)
+            while chunk := list(itertools.islice(ligands, chunk_size)):
+                rows = []
+                for name, smiles, mol in chunk:
+                    ligand = Chem.Mol(mol)
+                    ligand.RemoveAllConformers()
+                    rows.append([name, smiles, ligand.ToBinary(
+                        Chem.PropertyPickleOptions.AtomProps | Chem.PropertyPickleOptions.BondProps
+                    )])
+                sm.insert_ligands(rows)
+                sm.conn.commit()
+
+    @_wrap_exceptions
     def add_mol(
         self,
         mols: Iterable[Chem.Mol] | Chem.Mol,
-        docking_mode: str = "ad6",
+        docking_mode: str = RingtailDefaults.docking_mode,
         calculate_interactions: bool = RingtailDefaults.calculate_interactions,
         interaction_cutoffs: list = RingtailDefaults.interaction_cutoffs,
         receptor_string: str = None,
@@ -392,10 +421,12 @@ class RingtailCore:
         duplicate_handling: str = RingtailDefaults.duplicate_handling,
         finalize: bool = False,
         consent: bool = False,
+        existing_ligands_only: bool = False,
     ):
         """Add RDKit Mol objects directly to the database.
 
-        All poses in the provided mols are stored. To limit poses, filter before calling.
+        All valid poses with registered or supplied ligand data are stored.
+        To limit poses, filter before calling.
 
         Args:
             mols (Chem.Mol | Iterable[Chem.Mol]): docked molecule(s) with pose properties
@@ -407,6 +438,7 @@ class RingtailCore:
             duplicate_handling (str): how to handle duplicate Results rows
             finalize (bool): create the database indices after writing
             consent (bool): if the database has bookmarks or filters, delete them all (and any clusterings) so results can be added. Defaults to False, which raises OptionError in that case.
+            existing_ligands_only (bool): attach results to already-added ligands, assumes ligand has been added (poses with missing ligand are silently dropped)s
         """
         docking_mode = validate_docking_mode(docking_mode)
         if docking_mode != "ad6":
@@ -427,6 +459,7 @@ class RingtailCore:
                 m,
                 interaction_finder=interaction_finder,
                 calculate_interactions=calculate_interactions,
+                existing_ligands_only=existing_ligands_only,
             ),
             duplicate_handling,
             -1,
@@ -2549,7 +2582,7 @@ class RingtailCore:
             self.storageman.check_storage_ready(self._run_mode, docking_mode, num_poses)
             self._clear_filters_for_new_results(consent)
 
-        buffer = {"ligands": [], "poses": [], "interactions": []}
+        buffer = {"ligands": [], "poses": [], "interactions": [], "custom_data": []}
         with self.storageman as sm:
             for item in items:
                 try:
@@ -2559,10 +2592,10 @@ class RingtailCore:
                     continue
                 for key in buffer:
                     buffer[key].extend(result.get(key, []))
-                if len(buffer["ligands"]) >= chunk_size:
+                if len(buffer["poses"]) >= chunk_size:
                     sm.insert_data(buffer, duplicate_handling)
-                    buffer = {"ligands": [], "poses": [], "interactions": []}
-            if buffer["ligands"]:
+                    buffer = {"ligands": [], "poses": [], "interactions": [], "custom_data": []}
+            if buffer["poses"]:
                 sm.insert_data(buffer, duplicate_handling)
 
         if finalize:

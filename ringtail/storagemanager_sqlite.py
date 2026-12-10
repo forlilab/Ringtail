@@ -69,7 +69,7 @@ class StorageManagerSQLite(StorageManager):
 
     # region Methods for creating and inserting into tables the database
 
-    def _insert_ligands(self, ligands: list):
+    def insert_ligands(self, ligands: list):
         """Takes list of ligand rows, inserts into Ligands table using executemany.
 
         Args:

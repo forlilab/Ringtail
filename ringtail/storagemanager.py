@@ -274,7 +274,7 @@ class StorageManager(ABC):
         """
         ligands = docking_data.get("ligands", None)
         if ligands:
-            self._insert_ligands(ligands)
+            self.insert_ligands(ligands)
         interaction_data = docking_data.get("interactions", None)
         if interaction_data:
             self._insert_interaction_index_rows(interaction_data)
@@ -2801,6 +2801,15 @@ class StorageManager(ABC):
         ...
 
     @abstractmethod
+    def insert_ligands(self, ligands: list):
+        """Takes array of ligand rows, inserts into Ligands table.
+
+        Args:
+            ligand_array (list[list]): list of lists containing formatted ligand rows
+        """
+        ...
+
+    @abstractmethod
     def db_query(self, query: str, params: tuple = ()) -> Any:
         """Executes provided sql query. Returns cursor for results.
 
@@ -3663,7 +3672,7 @@ class StorageManager(ABC):
             results (list): list of arrays containing formatted result rows
             interactions (list): list of interactions
             custom_data (list | None): custom data supplied as properties in the RDKit Mol
-            options (dict): includes options on how to handle duplicates if there are any
+            duplicate_handling (str): policy for duplicate poses.
 
         """
         custom_cols = {}
@@ -3697,7 +3706,7 @@ class StorageManager(ABC):
         # then, move results from temp tables to database
         self._move_tempresults_to_database()
         logger.info(
-            f"Results ({len(results)} rows) and interactions ({len(interactions)} rows) have been added to the database"
+            f"Processed {len(results)} result rows and {len(interactions)} interaction rows"
         )
 
     def _insert_cluster_data(
@@ -5324,16 +5333,6 @@ class StorageManager(ABC):
 
         Args:
             data (list[dict]): _description_
-        """
-        ...
-
-    @abstractmethod
-    def _insert_ligands(self, ligands: list):
-        """Takes array of ligand rows, inserts into Ligands table.
-
-        Args:
-            ligand_array (list[list]): list of lists containing formatted ligand rows
-
         """
         ...
 

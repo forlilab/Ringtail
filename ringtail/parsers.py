@@ -819,45 +819,47 @@ def process_docked_mol(
     calculate_interactions: bool,
     interaction_finder=None,
     add_default_columns: bool = True,
+    existing_ligands_only: bool = False,
 ):
     """
-    Processes a single docked Mol, which includes removing certain properties and preserving others,
-    as well as parsing some like coordinates, as needed for the Ringtail database
+    Extract a docked Mol without modifying the supplied molecule.
+    Existing-ligand mode extracts pose data without generating SMILES or binary data.
 
     Args:
         mol (_type_): _description_
         calculate_interactions (bool): _description_
         interaction_finder (_type_, optional): _description_. Defaults to None.
-        add_default_columns (bool, optional): _description_. Defaults to True.
+        add_default_columns (bool): include default result columns.
+        existing_ligands_only (bool): omit SMILES generation and ligand serialization as ligand already exists in db
 
     Returns:
         _type_: _description_
     """
     ligname = mol.GetProp("_Name")
     run_number = 1
-    smiles = Chem.MolToSmiles(mol)
     interaction_rows = []
     results_dict = results_row() if add_default_columns else {}
     n_heavy = mol.GetNumHeavyAtoms()
     mol, mol_properties, custom_properties = prepare_mol_for_database(
-        mol, store_properties=["docking_score", "pose_rank"]
+        mol, store_properties=["docking_score", "pose_rank"],
+        prepare_ligand=not existing_ligands_only,
     )
-    ligand_row = [
-        ligname,
-        smiles,
-        mol.ToBinary(
-            Chem.PropertyPickleOptions.AtomProps | Chem.PropertyPickleOptions.BondProps
-        ),  # not storing atom or bond properties explicitly so they are pickled with mol
-    ]
+    ligand_rows = []
+    if not existing_ligands_only:
+        ligand_rows.append([
+            ligname,
+            Chem.MolToSmiles(mol),
+            mol.ToBinary(
+                Chem.PropertyPickleOptions.AtomProps | Chem.PropertyPickleOptions.BondProps
+            ),
+        ])
 
     results_dict.update(mol_properties)
     if results_dict.get("docking_score") is None:
         # A molecule with no docking score is not a docking result. Checked here rather
         # than left to the leff division below, which surfaced it as the far less useful
         # "unsupported operand type(s) for /: 'NoneType' and 'int'". The remaining
-        # properties are listed because the usual cause is a renamed one, and a score
-        # property that WAS understood has already been cleared by
-        # prepare_mol_for_database — so anything score-shaped still listed is the culprit.
+        # properties are listed because the usual cause is a renamed one.
         raise FileParsingErrorSdf(
             f"Molecule '{ligname}' has no '{db_to_ad6('docking_score')}' property, so it "
             f"is not a valid docking result. "
@@ -907,7 +909,7 @@ def process_docked_mol(
         )
 
     return {
-        "ligands": [ligand_row],
+        "ligands": ligand_rows,
         "poses": [dict_to_pose_record(results_dict)],
         "interactions": dicts_to_interaction_records(interaction_rows),
         "receptor": [],
@@ -966,40 +968,42 @@ def generate_ligand_data_list_from_pdbqt_dlg(
 
 
 def prepare_mol_for_database(
-    mol: Chem.Mol, store_properties: list = None
+    mol: Chem.Mol, store_properties: list = None, prepare_ligand: bool = True
 ) -> tuple[Chem.Mol, dict, dict]:
-    """
-    In this method right now the pose coordinates assumes one or more conformers,
-    while the property assumes only one mol with non-list property
+    """Read coordinates and properties without modifying the input molecule.
 
-    Args:
-        mol (Chem.Mol): _description_
-        store_properties (dict, optional): _description_. Defaults to None.
-
-    Returns:
-        tuple[Chem.Mol, dict]: _description_
+    ``store_properties`` names standard database columns whose corresponding
+    molecule properties are excluded from custom data. With ``prepare_ligand``,
+    return a conformer-free copy for serialization; otherwise return the input.
+    Molecule properties are retained in memory but excluded by the ligand's
+    AtomProps | BondProps serialization flags.
     """
     pose_coordinates = []
     for conf in mol.GetConformers():
         pose_coordinates.append(conf.GetPositions())
-    # remove conformer data and store one binary version of the rdkit
-    mol.RemoveAllConformers()
+    # Only copy when a conformer-free ligand is needed for serialization.
+    if prepare_ligand:
+        mol = Chem.Mol(mol)
+        mol.RemoveAllConformers()
+    standard_names = set()
     # Get a list of property names
     properties = {"pose_coordinates": pose_coordinates}
     if store_properties:
         for db_column in store_properties:
             prop_name = db_to_ad6(db_column)
+            standard_names.add(prop_name)
+            standard_names.update(ad6_deprecated_aliases.get(db_column, []))
             if mol.HasProp(prop_name):
                 properties.update(
                     {db_column: type_casting[db_column](mol.GetProp(prop_name))}
                 )
-                mol.ClearProp(prop_name)
             else:
                 properties.update({db_column: _read_deprecated_prop(mol, db_column)})
     # Collect remaining properties even when no standard properties were requested.
     custom_props = mol.GetPropsAsDict(
         includePrivate=False, includeComputed=False, autoConvertStrings=True
     )
+    custom_props = {k: v for k, v in custom_props.items() if k not in standard_names}
     return mol, properties, custom_props
 
 
@@ -1021,7 +1025,6 @@ def _read_deprecated_prop(mol: Chem.Mol, db_column: str):
                 f"or re-write these files with '{db_to_ad6(db_column)}'."
             )
         value = type_casting[db_column](mol.GetProp(old_name))
-        mol.ClearProp(old_name)
         return value
     return None
 

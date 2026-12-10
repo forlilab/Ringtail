@@ -859,6 +859,18 @@ class TestAD6Handling:
         assert tmp_db.table_length("Results") == 9
         assert tmp_db.table_length("Interactions") == 0
 
+    def test_existing_ligand_results(self, tmp_db):
+        from rdkit import Chem
+
+        mol = Chem.SDMolSupplier(
+            str(TEST_DATA / "ad6/docked_ligands.sdf"), removeHs=False
+        )[0]
+        tmp_db.add_ligands((mol.GetProp("_Name"), Chem.MolToSmiles(mol), mol))
+        assert tmp_db.table_length("Results") == 0
+        tmp_db.add_mol(mol, existing_ligands_only=True, calculate_interactions=False)
+        assert tmp_db.table_length("Ligands") == 1
+        assert tmp_db.table_length("Results") == 1
+
     def test_file_add(self, ad6_db):
         assert ad6_db.table_length("Results") == 9
         assert ad6_db.table_length("Interactions") == 53
