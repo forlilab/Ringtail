@@ -1101,7 +1101,7 @@ docking_file_parsers: dict[str, callable] = {
 
 
 ad6_aliases = {
-    "autodock_free_energy": "docking_score",
+    "autodock_score": "docking_score",
     "pose_id": "pose_rank",
     "_Name": "ligname",
 }
@@ -1109,7 +1109,13 @@ type_casting = {"docking_score": float, "pose_rank": int, "ligname": str}
 db_alias_to_ad6 = {v: k for k, v in ad6_aliases.items()}
 
 # TODO remove once AutoDock 6 has shipped and beta-era files are out of circulation.
-ad6_deprecated_aliases = {"docking_score": ["adng_free_energy"]}
+# AutoDock 6 renamed this property in commit 3e1f9f5 (2026-11-02), "rename in python:
+# score to overall, free_energy to score": autodock_free_energy -> autodock_score.
+# Builds from before that write autodock_free_energy, and pre-6.0 adng builds wrote
+# adng_free_energy, so both stay readable here.
+ad6_deprecated_aliases = {
+    "docking_score": ["autodock_free_energy", "adng_free_energy"]
+}
 
 # module level so the warning is once per reader process, not once per molecule
 _warned_deprecated_props = set()
